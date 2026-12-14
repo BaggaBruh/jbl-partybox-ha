@@ -31,6 +31,7 @@ PAIR_TIMEOUT_SECONDS = 30
 HEALTH_SECONDS = 30  # how often to re-check the Bluetooth adapters
 
 INITIAL_QUERIES = [
+    p.heartbeat,
     p.req_device_info,
     p.req_feature_info,
     p.req_player_info,
@@ -38,6 +39,7 @@ INITIAL_QUERIES = [
     p.req_bass_boost,
     p.req_simple_eq,
     p.req_feedback_tone,
+    p.req_light_info,
 ]
 
 
@@ -51,11 +53,13 @@ class SpeakerManager:
         self.address = None
         self.status = "disconnected"  # disconnected | connecting | connected
         self.state = {}
-        self.devices = {}  # last scan's results: address -> {name, rssi, last_seen}
+        self.devices = {}  # last scan's results, keyed by address
         self.paired = {}  # speaker-like devices paired in BlueZ: address -> {name, partybox}
         self.scanning = False
         self.pairing = None  # address being paired
         self.health = {"error": None, "adapters": []}
+        self.services = {}
+        self.playback = None
         self.log = collections.deque(maxlen=300)
         self.listeners = set()  # async callables(event: dict)
         self._reader = p.FrameReader()
@@ -84,16 +88,47 @@ class SpeakerManager:
     def auto_connect(self):
         return self.autoconnect != "off"
 
+    @property
+    def audio_address(self):
+        if self._user_disconnect:
+            return None
+        return self.address or self.autoconnect_target()
+
     def autoconnect_target(self):
         return {"off": None, "last": self._last}.get(self.autoconnect, self.autoconnect)
 
     # ---- Events ----
 
+    @property
+    def bluetooth_audio(self):
+        player = self.playback
+        if (player and player.output and player.output.address == self.audio_address
+                and self.state.get("audio_source", "bluetooth") == "bluetooth"):
+            return player
+        return None
+
+    def reported_state(self):
+        state = dict(self.state)
+        player = self.bluetooth_audio
+        # On multipoint the speaker can report the phone's level while HA's output is idle.
+        if player and (player.owner or player.paused or player.sink.state == "running"
+                       or "volume" not in state or not p.is_310(state.get("product_id"))):
+            state["volume_percent"] = round(player.volume * 100)
+        elif "volume" in state:
+            state["volume_percent"] = min(100, round(state["volume"] * 100 / p.VOLUME_MAX))
+        if player and (receiver := player.owner or player.paused):
+            state["player_status"] = "playing" if player.owner else "paused"
+            # A sender can use a signed stream URL as the title.
+            for key, text in zip(("song", "artist"), receiver.track):
+                state[key] = "" if "://" in text else text[:255]
+        return state
+
     def snapshot(self):
         return {
             "status": self.status,
+            "transport": self.transport if self.status == "connected" else None,
             "address": self.address,
-            "state": self.state,
+            "state": self.reported_state(),
             "devices": self._device_list(),
             "scanning": self.scanning,
             "reconnecting": bool(self._reconnect_task and not self._reconnect_task.done()),
@@ -102,8 +137,16 @@ class SpeakerManager:
             "auto_paused": self._pause_remaining(),
             "pairing": self.pairing,
             "capabilities": p.capabilities(self.state),
+            "services": dict(self.services),
             "bluetooth": {**self.health, "selected": bluez.adapter, **self._bluetooth_problem()},
         }
+
+    async def service_status(self, service, status, warning=False):
+        if self.services.get(service) == status:
+            return
+        self.services[service] = status
+        (log.warning if warning else log.info)("%s: %s", service, status)
+        await self._emit_state()
 
     def _bluetooth_problem(self):
         """What keeps Bluetooth from working, for the panel; `fix` is an adapter it can switch on."""
@@ -120,17 +163,36 @@ class SpeakerManager:
             chosen = adapters[0]
         if not chosen["powered"]:
             return {"problem": f"Bluetooth adapter {chosen['id']} is switched off.", "fix": chosen["id"]}
+        if chosen.get("ble") is False and self.health.get("l2cap") is False:
+            return {"problem": "Neither BLE nor Classic L2CAP is available on this adapter.", "fix": None}
+        if chosen.get("ble") is False:
+            return {"problem": f"Bluetooth adapter {chosen['id']} does not support BLE. Classic is available.",
+                    "fix": None, "partial": True}
+        if self.health.get("l2cap") is False:
+            return {"problem": "Classic L2CAP sockets unavailable. Check host networking. BLE is still enabled.",
+                    "fix": None, "partial": True}
         return {"problem": None, "fix": None}
 
     async def refresh_health(self):
         found = await _safe(bluez.health())
         if isinstance(found, str):
-            found = {"error": found, "adapters": []}
+            found = {"error": found, "adapters": [], "l2cap": False}
         chosen = next((a for a in found["adapters"] if a["id"] == bluez.adapter), None)
         att.source_address = chosen["address"] if chosen else None
-        if found != self.health:
-            self.health = found
-            await self._emit_state()
+        if found == self.health:
+            return
+        was_down = self._bluetooth_problem()["problem"]
+        self.health = found
+        check = self._bluetooth_problem()
+        problem = check["problem"]
+        if problem:
+            log.warning("Bluetooth check failed: %s", problem)
+        else:
+            active = chosen or found["adapters"][0]
+            log.info("Bluetooth ready: %s (BLE=%s, L2CAP=%s)", active["id"], active.get("ble"), found.get("l2cap"))
+        if was_down and (not problem or check.get("partial")):
+            self._start_auto()
+        await self._emit_state()
 
     async def health_loop(self):
         while True:
@@ -170,8 +232,10 @@ class SpeakerManager:
                 name=d["name"], rssi=d["rssi"], ble=d.get("ble", True),
                 partybox=d.get("partybox", True) or merged.get(address, {}).get("partybox", False))
         for address, d in self.known.items():
-            merged.setdefault(address, {"address": address}).update(
-                name=d["name"], known=True, partybox=True, last_connected=d.get("last_connected"))
+            device = merged.setdefault(address, {"address": address, "name": d["name"]})
+            if d["name"] != address and device["name"] == address:
+                device["name"] = d["name"]
+            device.update(known=True, partybox=True, last_connected=d.get("last_connected"))
         if self.address:
             current = merged.setdefault(self.address, {"address": self.address, "name": self.address})
             current["name"] = self.state.get("name") or current["name"]
@@ -210,8 +274,11 @@ class SpeakerManager:
             self.scanning = True
             await self._emit_state()
             try:
-                self.devices = await self._discover()
-                await self.refresh_paired()
+                async with asyncio.timeout(self.scan_timeout + 5):
+                    self.devices = await self._discover()
+                    await self.refresh_paired()
+            except TimeoutError:
+                raise BleakError("Bluetooth scan timed out. Please try again.") from None
             finally:
                 self.scanning = False
                 self._hold_auto()
@@ -224,24 +291,21 @@ class SpeakerManager:
             self.paired = {d["address"]: d for d in found}
 
     async def _discover(self):
-        devices = {}
         uuids_wanted = p.ADV_SERVICE_UUIDS | {p.SERVICE_UUID}
-        found, nearby = await asyncio.gather(
-            BleakScanner.discover(timeout=self.scan_timeout, return_adv=True, **_bleak_args()),
-            _safe(bluez.discover_nearby(self.scan_timeout, uuids_wanted)),
-        )
+        if bluez.MessageBus is not None:
+            nearby = await bluez.discover_nearby(self.scan_timeout, uuids_wanted)
+            return {d["address"]: d for d in nearby}
+        devices = {}
+        found = await BleakScanner.discover(timeout=self.scan_timeout, return_adv=True, **_bleak_args())
         for dev, adv in found.values():
             uuids = {u.lower() for u in adv.service_uuids} | {u.lower() for u in adv.service_data}
             name = dev.name or adv.local_name or ""
-            if uuids & p.ADV_SERVICE_UUIDS or "partybox" in name.lower() or p.SERVICE_UUID in uuids:
+            product = bluez.advertised_product({"ManufacturerData": adv.manufacturer_data})
+            if uuids & uuids_wanted or "partybox" in name.lower() or product:
                 devices[dev.address] = {
-                    "address": dev.address, "name": name or dev.address,
-                    "rssi": adv.rssi, "last_seen": time.time(),
+                    "address": dev.address, "name": name or dev.address, "rssi": adv.rssi,
+                    "product_id": product, "ble": True,
                 }
-        if isinstance(nearby, list):
-            for d in nearby:
-                if d["address"] not in devices:
-                    devices[d["address"]] = {**d, "ble": False, "last_seen": time.time()}
         return devices
 
     # ---- Connection ----
@@ -250,6 +314,36 @@ class SpeakerManager:
         if self.transport == "att":
             return bool(self.link and self.link.is_connected)
         return bool(self.client and self.client.is_connected)
+
+    def _product_id(self, address):
+        for source in (self.devices, self.paired, self.known):
+            if product := source.get(address, {}).get("product_id"):
+                return product
+        return None
+
+    def _use_audio_link(self, address, st):
+        # Attach to the 310's existing audio link once. A dropped channel needs a host relink.
+        return (isinstance(st, dict) and st.get("classic") and st["audio"]
+                and p.is_310(st.get("product_id") or self._product_id(address)))
+
+    def _prefer_ble(self, address, st):
+        """Use the 310's LE link without requiring an A2DP connection."""
+        if isinstance(st, dict):
+            if st["audio"] or st.get("classic"):
+                return False
+            if p.is_310(st.get("product_id") or self._product_id(address)) and (
+                not st.get("paired") or st["connected"]
+            ):
+                return True
+            if st.get("paired"):
+                return False
+            if st.get("ble"):
+                return True
+            if st["has_a2dp"] or st["connected"]:
+                return False
+        return address not in self.paired and (
+            self.devices.get(address, {}).get("ble") or self.known.get(address, {}).get("transport") == "gatt"
+        )
 
     async def connect_to(self, address, pair=False):
         """The user picked a speaker: this overrides any attempt in progress. False if superseded."""
@@ -290,13 +384,13 @@ class SpeakerManager:
                     raise BleakError(f"pairing failed: {err}")
                 await self._log("info", b"", f"paired with {address}")
                 await self.refresh_paired()
-            # Same rule as the reconnect loop: the speaker only keeps our channel on a host-made link
             st = await _safe(bluez.link_state(address))
-            relinked = False
-            # Any speaker that offers audio over classic Bluetooth gets a host-made link first;
-            # waiting until it's linked or remembered as "att" let a one-off BLE session decide.
-            if isinstance(st, dict) and (st["connected"] or st["has_a2dp"]
-                                         or self.known.get(address, {}).get("transport") == "att"):
+            prefer_att = False if self._prefer_ble(address, st) and not pair else None
+            if self._use_audio_link(address, st):
+                prefer_att = True
+            elif prefer_att is None and isinstance(st, dict) and (
+                st["connected"] or st["has_a2dp"] or self.known.get(address, {}).get("transport") == "att"
+            ):
                 err = await self._relink(address)
                 if err and st["connected"]:
                     # Lost the race against the speaker's own reconnect; take the link by blocking it
@@ -305,10 +399,10 @@ class SpeakerManager:
                 if err:
                     await self._log("info", b"", f"re-linking speaker from the host: {err}")
                 else:
-                    relinked = True
+                    prefer_att = True
                     await self._wait_for_audio(AUDIO_WAIT_SECONDS)
                     await asyncio.sleep(SETTLE_SECONDS)
-            await self.connect(address, prefer_att=relinked)
+            await self.connect(address, prefer_att=prefer_att)
             if self.status != "connected":
                 raise BleakError("the speaker dropped the connection right away")
         except Exception as e:
@@ -331,8 +425,8 @@ class SpeakerManager:
         finally:
             self._paging = None
 
-    async def connect(self, address, ble_fallback=True, prefer_att=False):
-        """prefer_att: the host just (re)created the classic link, so use it rather than BLE."""
+    async def connect(self, address, ble_fallback=True, prefer_att=None):
+        """Use the remembered transport unless the current BlueZ link determines it."""
         if self._link_up():
             if self.address == address:
                 return
@@ -341,10 +435,15 @@ class SpeakerManager:
         self.address = address
         self.status = "connecting"
         self.state = {}
+        if product := self._product_id(address):
+            self.state["product_id"] = product
         await self._emit_state()
+        control_only = prefer_att is False
         try:
             opened = False
-            if prefer_att or (self.known.get(address) or self._load_last()).get("transport") == "att":
+            if prefer_att is None:
+                prefer_att = self.known.get(address, {}).get("transport") == "att"
+            if prefer_att:
                 try:
                     await self._open_att(address)
                     opened = True
@@ -371,7 +470,7 @@ class SpeakerManager:
             raise
         self.status = "connected"
         self._connected_at = self._last_rx = time.monotonic()
-        self._save_last(address, self.transport)
+        self._save_last(address, self.transport, control_only=control_only)
         mtu = f", mtu {self.client.mtu_size}" if self.transport == "gatt" else ""
         took = f" (reconnected {time.monotonic() - self._dropped_at:.0f} s after the drop)" if self._dropped_at else ""
         self._dropped_at = None
@@ -381,11 +480,16 @@ class SpeakerManager:
         await self.refresh()
 
     async def _open(self, address):
-        device = await BleakScanner.find_device_by_address(address, timeout=self.scan_timeout, **_bleak_args())
+        async with asyncio.timeout(self.scan_timeout + 5):
+            device = await BleakScanner.find_device_by_address(address, timeout=self.scan_timeout, **_bleak_args())
         if device is None:
             raise BleakError(f"{address} not found; is it on and not connected to the JBL app?")
+        details = getattr(device, "details", None)
+        if isinstance(details, dict) and (product := bluez.advertised_product(details.get("props", {}))):
+            self.state["product_id"] = product
         client = BleakClient(device, disconnected_callback=self._on_disconnect, timeout=30.0, **_bleak_args())
-        await client.connect()
+        async with bluez.prefer_le(device):
+            await client.connect()
         self.client = client
         self.transport = "gatt"
         await self._setup(client)
@@ -439,7 +543,9 @@ class SpeakerManager:
         props = ", ".join(f"{c.uuid[-4:]}:{'/'.join(c.properties)}" for c in svc.characteristics)
         await self._log("info", b"", f"characteristics {props}")
 
-    async def disconnect(self):
+    async def disconnect(self, *, host=False):
+        # _stop_connecting already disconnects a pending BlueZ connection.
+        address = self.address if host and not self._paging else None
         self._user_disconnect = True
         await self._stop_connecting()
         self._clear_hold()
@@ -447,7 +553,11 @@ class SpeakerManager:
         await self._close_link()
         self.status = "disconnected"
         self._dropped_at = None
-        await self._emit_state()
+        try:
+            if address:
+                await asyncio.wait_for(bluez.disconnect(address), 10)
+        finally:
+            await self._emit_state()
 
     def _on_disconnect(self, _client):
         # connect() handles failures that happen while it's still running
@@ -478,7 +588,7 @@ class SpeakerManager:
         self._schedule_reconnect()
 
     def _schedule_reconnect(self):
-        if self._user_disconnect or not self.auto_connect or not self.address or self._auto_paused():
+        if self._user_disconnect or not self.auto_connect or not self.address or self._auto_paused() or self.scanning:
             return
         if self._reconnect_task and not self._reconnect_task.done():
             return
@@ -570,11 +680,7 @@ class SpeakerManager:
         await self._emit_state()
 
     async def _reconnect_loop(self):
-        # The speaker only keeps our control channel open on a link the host set up
-        # (Device1.Connect). On a link it set up itself (its auto-reconnect after power-on) it
-        # closes the channel after ~5 s. So every reconnect (re)creates the link from the host:
-        # immediately when the speaker links itself, otherwise by paging it every few seconds.
-        # Every Nth failure also tries a plain connect, in case BlueZ can't be driven at all.
+        # Some speakers drop ATT after ~5 s on a speaker-initiated link. Recover from the host.
         started = next_page = time.monotonic()
         failures = races = 0  # races: re-links lost in a row while the speaker held a link of its own
         while not self._user_disconnect and self.status != "connected":
@@ -588,11 +694,17 @@ class SpeakerManager:
                 await self._emit_state()
             st = await _safe(bluez.link_state(self.address))
             linked = isinstance(st, dict) and st["connected"]
+            control_only = self._prefer_ble(self.address, st)
             if not linked and time.monotonic() < next_page:
                 continue
             # A direct connect can't win while the speaker holds a link of its own (BLE finds no
             # GATT and the speaker drops the channel), so it's only a fallback when it's unlinked.
-            if not linked and failures % FALLBACK_EVERY == FALLBACK_EVERY - 1:
+            direct = not linked and failures % FALLBACK_EVERY == FALLBACK_EVERY - 1
+            if not failures and self._dropped_at is None and self._use_audio_link(self.address, st):
+                await self._log("info", b"", "using the existing Bluetooth audio link")
+            elif control_only:
+                await self._log("info", b"", "connecting over BLE without pairing")
+            elif direct:
                 await self._log("info", b"", "host re-link keeps failing; trying a direct connect")
             else:
                 block = linked and races >= BLOCK_AFTER
@@ -611,8 +723,8 @@ class SpeakerManager:
                 await self._wait_for_audio(AUDIO_WAIT_SECONDS)
                 await asyncio.sleep(SETTLE_SECONDS)
             try:
-                direct = not linked and failures % FALLBACK_EVERY == FALLBACK_EVERY - 1
-                await self.connect(self.address, ble_fallback=direct, prefer_att=not direct)
+                preference = False if control_only else None if direct else True
+                await self.connect(self.address, ble_fallback=direct or control_only, prefer_att=preference)
                 if self.status == "connected":
                     return
                 # Dropped while connect() was still sending its initial queries; the drop handler
@@ -677,6 +789,8 @@ class SpeakerManager:
         for q in INITIAL_QUERIES:
             if not self._link_up():
                 break
+            if q is p.req_light_info and not p.is_310(self.state.get("product_id")):
+                continue
             try:
                 await self.send(q())
             except Exception as e:
@@ -700,6 +814,10 @@ class SpeakerManager:
             if cmd == p.HEARTBEAT or (cmd == p.ACK and payload[:1] == bytes([p.HEARTBEAT])):
                 continue
             upd = p.parse_frame(cmd, payload)
+            if cmd == p.RESP_LIGHT_INFO and not p.is_310(self.state.get("product_id")):
+                upd = {}
+            if cmd == p.RET_FEATURE_INFO and self.state.get("firmware"):
+                upd.pop("firmware", None)
             ack = upd.pop("_ack", None)
             hb = upd.pop("_heartbeat_s", None)
             if hb:
@@ -714,7 +832,7 @@ class SpeakerManager:
             await self._log("rx", raw, note)
             if upd:
                 self.state.update(upd)
-                self._note_name()
+                self._note_device()
                 changed = True
         if changed:
             await self._emit_state()
@@ -728,8 +846,45 @@ class SpeakerManager:
 
     # ---- Actions ----
 
+    def _light(self, on, caps):
+        pattern = self.state.get("light_pattern") or 1
+        frames = [p.set_light_switch(on), p.set_light_pattern(pattern if on else 0)]
+        update = {"light_on": on}
+        if not on:
+            for name in p.FLASH_TOKENS:
+                if caps[name]:
+                    frames.append(p.set_light_toggle(name, False))
+                    update[name] = False
+        return frames, update
+
     async def action(self, name, value=None):
         s = self.state
+        caps = p.capabilities(s)
+        if name == "audio_source" and value not in caps["audio_sources"]:
+            raise ValueError("unsupported audio source")
+        if name == "light_pattern" and int(value) != 0 and int(value) not in caps["light_patterns"]:
+            raise ValueError("unsupported light pattern")
+        if caps.get(name) is False:
+            raise ValueError(f"unsupported action {name}")
+        if name in ("volume", "volume_percent"):
+            level = float(value) / (100 if name == "volume_percent" else p.VOLUME_MAX)
+            if player := self.bluetooth_audio:
+                await player.set_volume(level)
+                return
+            if not 0 <= level <= 1:
+                raise ValueError("Volume must be between 0 and 100%.")
+            name, value = "volume", round(level * p.VOLUME_MAX)
+        if name in ("play", "pause") and (player := self.bluetooth_audio):
+            async with player.lock:
+                if player is not self.bluetooth_audio:
+                    raise RuntimeError("Bluetooth audio output disconnected.")
+                if receiver := player.owner or player.paused:
+                    await receiver.transport(name)
+                    await self._emit_state()
+                    return
+                if await bluez.media_control(player.output.address, name):
+                    return
+            # A second Bluetooth source may be reachable only through the speaker.
         builders = {
             "volume": lambda: (p.set_volume(value), {"volume": int(value)}),
             "primary_volume": lambda: (p.set_primary_volume(value), {"primary_volume": int(value)}),
@@ -748,15 +903,10 @@ class SpeakerManager:
             "feedback_tone": lambda: (p.set_feedback_tone(bool(value)), {"feedback_tone": bool(value)}),
             "volume_boost": lambda: (p.set_volume_boost(bool(value)), {"volume_boost": bool(value)}),
             "lock_panel": lambda: (p.set_lock_panel(bool(value)), {"lock_panel": bool(value)}),
-            "rename": lambda: (p.set_device_name(str(value)), {"name": str(value)[:16]}),
-            # Newer models use the main switch; older ones turn lights off by selecting pattern OFF
-            # (LightShowControlViewModel), so send both.
-            "light": lambda: (
-                [p.set_light_switch(bool(value)),
-                 p.set_light_pattern(s.get("light_pattern") or 1 if value else 0)],
-                {"light_on": bool(value)},
-            ),
-            "light_pattern": lambda: (p.set_light_pattern(int(value)), {"light_pattern": int(value), "light_on": True}),
+            "audio_source": lambda: (p.set_audio_source(value), {"audio_source": value}),
+            "rename": lambda: (p.set_device_name(str(value)), {"name": p.device_name(str(value))}),
+            "light": lambda: self._light(bool(value), caps),
+            "light_pattern": lambda: (p.set_light_pattern(int(value)), {"light_pattern": int(value), "light_on": int(value) != 0}),
             "light_color": lambda: (p.set_light_color(*_hex_rgb(value)), {"light_color": value}),
             "power_off": lambda: (p.power_off(), {}),
             "raw": lambda: (bytes.fromhex(str(value).replace(" ", "")), {}),
@@ -764,40 +914,52 @@ class SpeakerManager:
         if name == "refresh":
             await self.refresh()
             return
-        if name not in builders:
+        if name in p.LIGHT_TOGGLES:
+            data, optimistic = p.set_light_toggle(name, bool(value)), {name: bool(value)}
+        elif name in builders:
+            data, optimistic = builders[name]()
+        else:
             raise ValueError(f"unknown action {name}")
-        data, optimistic = builders[name]()
+        if name == "light_color" and caps["light_color_lock"]:
+            optimistic["light_color_lock"] = True
         for frame in data if isinstance(data, list) else [data]:
             await self.send(frame)
         if optimistic:
             s.update(optimistic)
-            self._note_name()
+            self._note_device()
             await self._emit_state()
+        if p.is_310(s.get("product_id")) and (name in p.LIGHT_TOGGLES or name in ("light", "light_pattern", "light_color")):
+            await self._delayed(p.req_light_info())
+        elif name in ("rename", "audio_source"):
+            await self._delayed(p.req_device_info())
 
     # ---- Persistence ----
 
-    def _save_last(self, address, transport):
+    def _save_last(self, address, transport, control_only=False):
         self._last = address
-        if transport == "gatt" and self.known.get(address, {}).get("transport") == "att":
+        if transport == "gatt" and not control_only and self.known.get(address, {}).get("transport") == "att":
             # A speaker that needed classic Bluetooth once will again whenever HA is its audio
             # source; a lucky BLE session mustn't make every later connect try BLE first.
             transport = "att"
         self.known[address] = {
             "name": self.device_name(address), "transport": transport, "last_connected": time.time(),
         }
+        if self.state.get("product_id"):
+            self.known[address]["product_id"] = self.state["product_id"]
         self._save()
 
-    def _note_name(self):
+    def _note_device(self):
         entry = self.known.get(self.address)
-        name = self.state.get("name")
-        if entry and name and entry["name"] != name:
-            entry["name"] = name
+        info = {k: self.state[k] for k in ("name", "product_id") if self.state.get(k)}
+        if entry and any(entry.get(k) != v for k, v in info.items()):
+            entry.update(info)
             self._save()
 
     def device_name(self, address):
-        for source in (self.known, self.devices, self.paired):
-            if address in source and source[address].get("name"):
-                return source[address]["name"]
+        for source in (self.devices, self.paired, self.known):
+            name = source.get(address, {}).get("name")
+            if name and name != address:
+                return name
         return address
 
     def _save(self):
@@ -809,10 +971,6 @@ class SpeakerManager:
             os.replace(tmp, STATE_FILE)
         except OSError:
             pass
-
-    def _load_last(self):
-        last = self.load_last_info()
-        return last if last.get("address") == self.address else {}
 
     @staticmethod
     def load_last_info():

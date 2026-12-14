@@ -15,7 +15,8 @@ _TLV_TOKENS = {
 }
 _ALWAYS_BLANK = {0x85}  # the address of a linked speaker
 _SAFE_STATE = ("product_id", "model_id", "firmware", "audio_source", "player_status", "battery", "charging",
-               "ac_powered", "features", "bass_boost", "eq_enabled", "light_on", "light_pattern")
+               "ac_powered", "features", "bass_boost", "eq_enabled", "light_on", "light_pattern",
+               "light_color", "flash_constant", "flash_music", "flash_selective", "light_color_lock")
 
 
 def scrub_hex(hex_str):

@@ -149,7 +149,7 @@ if "--demo" in sys.argv:
     import mqtt_bridge
 
     async def fake_bridge_run(self):
-        self.status = "connected to core-mosquitto:1883"
+        await self.mgr.service_status("MQTT", "connected to core-mosquitto:1883")
         await asyncio.Event().wait()
 
     mqtt_bridge.MqttBridge.run = fake_bridge_run

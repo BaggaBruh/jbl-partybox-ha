@@ -2,7 +2,8 @@
 
 Reconstructed from the JBL PartyBox Android app 3.14.20 (`com.harman.sdk`) and verified on a
 PartyBox speaker from Home Assistant OS / BlueZ.
-"Verified" below means seen on that speaker; everything else comes from the decompiled app.
+The 310 observations below come from a separate speaker on firmware 1.55.0.
+Other unverified details come from the decompiled app.
 
 ## Transport
 
@@ -20,6 +21,11 @@ PartyBox speaker from Home Assistant OS / BlueZ.
   then in a per-device service UUID, then in `0x1801`; only the characteristic UUIDs matter.
 - Advertising service data UUIDs used for discovery: `fddf` (PartyBox), `dffd` / `fc69` (Pro).
 - The app requests MTU 512 and sends one command at a time.
+
+On the 310, manufacturer data for company `0x0ecb` starts with `5d 1f` even after a
+rename. The product ID in device information is `1f5d`. LE GATT control works without
+pairing for audio. The app can temporarily prefer the LE bearer for an unpaired device
+and BR/EDR for explicit audio pairing where BlueZ exposes `PreferredBearer`.
 
 ### Classic Bluetooth (verified)
 
@@ -54,10 +60,15 @@ disconnect the device in BlueZ if the speaker linked itself, call `Device1.Conne
 the A2DP transport to appear, then open PSM 31. Sessions on host-created links also answer
 `AA 11 00` with device info (`AA 12 05 00 44 02 16 80`); speaker-created ones don't.
 
+On the 310, try the existing A2DP link first to avoid interrupting playback. If that
+channel drops, recover with a host-created link. A working Classic session may supply
+only partial device information. Keep the advertised or remembered product ID and use
+the feature report for firmware when necessary.
+
 ### Keep-alive
 
-The app sends `AA EA 00` (heartbeat) every 5 s (`HmDevice.delayDuration`); the speaker can
-change the interval with command `0xEB` (payload = seconds).
+The app sends `AA EA 00` (heartbeat) when refreshing state and every 5 s by default.
+The speaker can change the interval with command `0xEB` (payload = seconds).
 
 ## Frames
 
@@ -76,9 +87,14 @@ Generic acknowledgement from the speaker: `AA 00 02 <cmd> <status>` (status `00`
 
 ### Player (verified)
 
+With a Bluetooth audio output the panel and MQTT set its volume directly.
+The frames below still work for control-only connections and other inputs.
+Play and pause go to the active receiver or a BlueZ media player when available.
+A speaker with a second Bluetooth source can report playback status without a track title.
+
 | Action | Frame |
 |---|---|
-| Set volume (0–32; the app's slider max is 32) | `AA 43 04 <i> 42 01 <vol>` |
+| Set speaker volume (0–32 steps) | `AA 43 04 <i> 42 01 <vol>` |
 | Primary / secondary volume (stereo pair of different models) | `AA 43 04 <i> 46 01 <vol>` / `… 47 01 <vol>` |
 | Mute on/off | `AA 43 04 <i> 43 01 <01/00>` |
 | Pause / play / previous / next | `AA 43 04 <i> 41 01 <01/02/03/04>` |
@@ -108,11 +124,18 @@ EQ reply seen: `AA 92 08 00 C1 01 00 02 02 00 00` (category, on, bands, plus two
 | Main switch (newer models) | `AA 33 04 <i> 99 01 <01/00>` |
 | Pattern (older models turn lights off with pattern `00`) | `AA 33 04 <i> 31 01 <pattern>` |
 | Static colour | `AA 33 09 <i> 36 01 01 32 03 <r> <g> <b>` |
-| Request light info | `AA 31 00` → `AA 32 …` |
+| Color lock / hue cycle (verified on PB310) | `AA 33 04 <i> 36 01 <01 locked / 00 hue cycle>` |
+| White flash / strobe modes (verified on PB310) | `AA 33 04 <i> <33/34/35> 01 <01/00>` |
+| Request light info (verified on PB310) | `AA 31 00` → `AA 32 <len> <i> <tok> <len> <val>...` |
 
 Patterns: 0 off, 1 Rock, 2 Neon, 3 Club, 4 Flow, 5 Ripple, 6 Cross, 7 Flash, 8 custom, 9 Loop,
-10 Bounce, 11 Trim, 12 Switch, 13 Freeze. The app picks main switch vs pattern OFF per model
-(`LightShowControlViewModel`); sending both is harmless (both are ACKed on the test speaker).
+10 Bounce, 11 Trim, 12 Switch, 13 Freeze. On PartyBox 310 (`1f5d`, FW `1.55.0`), only patterns
+`1..5` (Rock, Neon, Club, Flow, Ripple) apply, and main switch `99` is ACKed without effect.
+Turning all lights off requires pattern `00` plus clearing flash tokens `33`, `34`, `35`.
+
+Light info (`AA 32`, verified on PartyBox 310): `31` pattern, `32` 3-byte RGB color, `33` fast
+constant white flash, `34` music-reactive flash, `35` selective music flash, `36` color lock
+(`01` fixed RGB, `00` automatic hue cycling).
 
 ### Device
 
@@ -120,20 +143,27 @@ Patterns: 0 off, 1 Rock, 2 Neon, 3 Club, 4 Flow, 5 Ripple, 6 Cross, 7 Flash, 8 c
 |---|---|
 | Request device info | `AA 11 00` → `AA 12 …` |
 | Request battery | `AA 13 02 <i> 33` (test speaker only ACKs) |
-| Rename (≤16 bytes UTF-8) | `AA 13 <len+3> <i> C1 <len> <name>` |
+| Switch input (verified on PB310) | `AA 13 04 <i> 36 01 <01 BT / 02 AUX / 03 USB>` |
+| Rename (≤16 bytes UTF-8, verified on PB310) | `AA 13 <len+3> <i> C1 <len> <name>` |
 | Lock top panel | `AA 13 04 <i> 55 01 <01/00>` |
-| Power off | `AA 03 01 04` |
-| Request feature info | `AA A1 00` → `AA A2 …` (see below) |
+| Power off (ignored on PB310) | `AA 03 01 04` |
+| Request feature info (verified on PB310) | `AA A1 00` → `AA A2 …` (see below) |
+
+On the 310, writing token `36` with `AA 13` changes the active input. The speaker
+reports the selected input with the same token in `AA 12`. Other models may report
+their input in `AA 12`, but we don't know which command switches it on those models.
 
 Device info (`AA 12 <len> <i>` + `<token> <len> <value>`, verified format): `31` product id,
-`32` model id, `33` battery (bit 7 charging, bits 0–6 percent, `F0` = mains without battery),
-`36` audio source (0 none, 1 Bluetooth, 2 aux, 3 USB, 4 optical, 7 USB audio), `37` MAC,
-`40` serial, `41` firmware, `44` settings CRC (also in the BLE advertisement), `C1` name.
+`32` model id, `33` battery (bit 7 charging, bits 0–6 percent, `F0` = mains without battery;
+also pushed unsolicited over Classic ATT as `AA 12 04 00 33 01 <val>`), `36` audio source
+(0 none, 1 Bluetooth, 2 aux, 3 USB, 4 optical, 7 USB audio; PB310 supports BT/AUX/USB),
+`37` MAC, `40` serial, `41` firmware, `44` settings CRC (also in the BLE advertisement), `C1` name.
 
-Feature info (`AA A2 <len>` + `<token> <len> <value>`, no device index; from
-`ReqDevFeatureInfoCommand`, not yet seen on real hardware): `A1` version, `A2` TWS volume, `A3` user
-EQ, `A5` feedback tone, `A6` PartyLight stage, `A8` cross TWS, `AD` volume boost, `AE` lock top panel,
-`AF` tone shifter, `B0` LE Audio. Value `01` means supported.
+Feature info (`AA A2 <len>` + `<token> <len> <value>`, no device index; verified on PB310 FW `1.55.0`
+as `AA A2 11 A1 03 01 37 00 A2 01 00 A3 01 01 A4 01 01 A5 01 01` followed by `AA A3 00`): `A1`
+3-byte firmware version, `A2` TWS volume, `A3` user EQ, `A4` unknown (`01` on PB310), `A5` feedback
+tone, `A6` PartyLight stage, `A8` cross TWS, `AD` volume boost, `AE` lock top panel, `AF` tone
+shifter, `B0` LE Audio. Value `01` means supported.
 
 The app also has a per-model table (`assets/ProductListConfig.json`, keyed by product id) with flags
 such as `supportPowerOff` and `supportSetDeviceName`. `protocol.PRODUCTS` holds the relevant part.

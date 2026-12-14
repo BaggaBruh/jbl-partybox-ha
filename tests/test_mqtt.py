@@ -29,7 +29,8 @@ async def main():
     mgr.address, mgr.status = ADDR, "connected"
     mgr.state = {"name": "Living Room", "volume": 10, "muted": False, "player_status": "playing",
                  "song": "Not Playing", "bass_boost": 1, "eq_enabled": True, "eq_bass": 2, "eq_mid": 0,
-                 "eq_treble": 0, "feedback_tone": True, "audio_source": "bluetooth"}
+                 "eq_treble": 0, "feedback_tone": True, "audio_source": "bluetooth",
+                 "product_id": "1F5D", "light_on": True, "light_pattern": 3, "flash_music": False}
     actions = []
 
     async def fake_action(name, value=None):
@@ -70,6 +71,11 @@ async def main():
               "| availability:", seen["partybox/123456789abc/availability"],
               "| bridge:", seen["partybox/bridge/status"])
         print("light:", seen["partybox/123456789abc/light"])
+        light = json.loads(seen["homeassistant/light/partybox_123456789abc/light_show/config"])
+        assert light["effect_list"] == ["Rock", "Neon", "Club", "Flow", "Ripple"]
+        inputs = json.loads(seen["homeassistant/select/partybox_123456789abc/audio_source/config"])
+        assert inputs["options"] == ["bluetooth", "aux", "usb"]
+        assert seen["homeassistant/sensor/partybox_123456789abc/audio_source/config"]
 
         base = "partybox/123456789abc"
         await ha.publish(f"{base}/volume/set", "20")
@@ -80,11 +86,14 @@ async def main():
         await ha.publish(f"{base}/light_show/set", json.dumps({"state": "ON", "color": {"r": 255, "g": 0, "b": 16}}))
         await ha.publish(f"{base}/light_show/set", json.dumps({"state": "OFF"}))
         await ha.publish(f"{base}/previous/set", "PRESS")
+        await ha.publish(f"{base}/audio_source/set", "aux")
+        await ha.publish(f"{base}/flash_music/set", "ON")
         await ha.publish("partybox/aabbccddeeff/volume/set", "5")  # other speaker: ignored
         await collect(2)
         print("actions:", actions)
         print("state volume after command:", json.loads(seen[f"{base}/state"])["volume"])
         assert ("volume", 20) in actions and ("prev", None) in actions, actions
+        assert ("audio_source", "aux") in actions and ("flash_music", True) in actions, actions
         assert ("volume", 5) not in actions, "command for another speaker was accepted"
         assert json.loads(seen[f"{base}/state"])["volume"] == 20
         assert seen[f"{base}/connected"] == "ON"

@@ -220,7 +220,11 @@ class AttLink:
 
     async def close(self):
         sock, self._sock = self._sock, None
-        if self._reader:
-            self._reader.cancel()
-        if sock:
-            sock.close()
+        try:
+            if self._reader:
+                self._reader.cancel()
+                # Remove the reader before D-Bus can reuse this file descriptor.
+                await asyncio.gather(self._reader, return_exceptions=True)
+        finally:
+            if sock:
+                sock.close()

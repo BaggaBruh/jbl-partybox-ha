@@ -5,6 +5,9 @@ connected over BR/EDR, no BLE GATT services show up; these helpers report what B
 and let us re-create the classic link from the host side.
 """
 import asyncio
+import logging
+import socket
+from contextlib import asynccontextmanager
 
 try:
     from dbus_fast import BusType, Message, MessageType, Variant
@@ -13,6 +16,7 @@ except ImportError:  # not on Linux
     MessageBus = None
 
 BLUEZ = "org.bluez"
+log = logging.getLogger("partybox.bluez")
 adapter = None  # adapter id ("hci0") to use; None means BlueZ's first one
 _INTERESTING = ("Paired", "Bonded", "Trusted", "Connected", "ServicesResolved", "AddressType", "Class", "Name")
 
@@ -39,22 +43,28 @@ def _adapters(objects):
                 "id": path.rsplit("/", 1)[-1], "address": a["Address"].value,
                 "name": (a["Alias"].value if "Alias" in a else "") or path.rsplit("/", 1)[-1],
                 "powered": bool(a["Powered"].value),
+                "ble": "central" in a["Roles"].value if "Roles" in a else None,
             })
     return found
 
 
 async def health():
-    """{"error": why BlueZ can't be used or None, "adapters": [{id, address, name, powered}]}."""
+    """{"error": why BlueZ can't be used or None, "adapters": [...], "l2cap": bool}."""
+    try:
+        socket.socket(socket.AF_BLUETOOTH, socket.SOCK_SEQPACKET, socket.BTPROTO_L2CAP).close()
+        l2cap = True
+    except (AttributeError, OSError):
+        l2cap = False
     if MessageBus is None:
-        return {"error": "BlueZ isn't available on this system", "adapters": []}
+        return {"error": "BlueZ isn't available on this system", "adapters": [], "l2cap": l2cap}
     try:
         bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
     except Exception as e:
-        return {"error": f"can't reach D-Bus ({e})", "adapters": []}
+        return {"error": f"can't reach D-Bus ({e})", "adapters": [], "l2cap": l2cap}
     try:
-        return {"error": None, "adapters": _adapters(await _objects(bus))}
+        return {"error": None, "adapters": _adapters(await _objects(bus)), "l2cap": l2cap}
     except Exception as e:
-        return {"error": f"can't reach BlueZ ({e})", "adapters": []}
+        return {"error": f"can't reach BlueZ ({e})", "adapters": [], "l2cap": l2cap}
     finally:
         bus.disconnect()
 
@@ -86,27 +96,41 @@ async def _adapter_path(bus):
 async def _discovery(bus, on):
     path = await _adapter_path(bus)
     if on:
-        # BlueZ merges this with bleak's LE-only filter, so classic-only speakers show up too
+        # One session covers both LE advertisements and classic pairing mode.
         await bus.call(Message(
             destination=BLUEZ, path=path, interface="org.bluez.Adapter1", member="SetDiscoveryFilter",
             signature="a{sv}", body=[{"Transport": Variant("s", "auto")}],
         ))
-    await bus.call(Message(
+    reply = await bus.call(Message(
         destination=BLUEZ, path=path, interface="org.bluez.Adapter1", member="StartDiscovery" if on else "StopDiscovery",
     ))
+    if on and reply.message_type == MessageType.ERROR:
+        raise RuntimeError(_error("StartDiscovery", reply))
+
+
+def _advertises_le(props):
+    return "AdvertisingFlags" in props or bool(props.get("ServiceData")) or props.get("AddressType") == "random"
+
+
+def advertised_product(props):
+    # The 310 advertises its product ID little-endian, even after a rename.
+    data = props.get("ManufacturerData", {}).get(0x0ECB, b"")
+    if getattr(data, "value", data)[:2] == b"\x5d\x1f":
+        return "1F5D"
+    return None
 
 
 def _looks_like_speaker(props, speaker_uuids):
     name = props.get("Alias") or props.get("Name") or props["Address"]
     uuids = {u.lower() for u in [*props.get("UUIDs", []), *props.get("ServiceData", {})]}
-    partybox = bool(uuids & speaker_uuids) or "partybox" in name.lower()
+    partybox = bool(uuids & speaker_uuids) or "partybox" in name.lower() or bool(advertised_product(props))
     # A renamed speaker often doesn't show its PartyBox service once it's connected for audio, so
     # also accept everything of the audio/video major class (not phones, keyboards).
     return name, partybox, partybox or (props.get("Class", 0) >> 8) & 0x1F == 4
 
 
 async def discover_nearby(seconds, speaker_uuids):
-    """Unpaired speaker-like devices in range, including classic-only ones (speakers in pairing mode)."""
+    """Speaker-like devices in range, including classic-only ones."""
     if MessageBus is None:
         return []
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
@@ -119,22 +143,93 @@ async def discover_nearby(seconds, speaker_uuids):
             if not dev or not _on_adapter(path):
                 continue
             props = {k: v.value for k, v in dev.items()}
-            if props.get("Paired") or props.get("Bonded") or "RSSI" not in props:
+            if "RSSI" not in props:
                 continue
             name, partybox, speaker = _looks_like_speaker(props, speaker_uuids)
             if speaker:
-                found.append({"address": props["Address"], "name": name, "partybox": partybox, "rssi": props["RSSI"]})
+                found.append({"address": props["Address"], "name": name, "partybox": partybox,
+                              "rssi": props["RSSI"], "ble": _advertises_le(props),
+                              "product_id": advertised_product(props)})
         return found
     finally:
         bus.disconnect()  # also ends this client's discovery session
 
 
-async def pair(address, timeout=30.0):
-    """Pair and trust the speaker. Returns None or an error string.
+@asynccontextmanager
+async def _prefer_bearer(bus, path, props, bearer):
+    previous = props.get("PreferredBearer")
+    if not previous or previous == bearer:
+        yield
+        return
 
-    No agent is registered: BlueZ then pairs as NoInputNoOutput ("just works"), which suits a
-    speaker without a display. Trusting it lets the speaker reconnect its audio by itself.
-    """
+    async def set_bearer(value):
+        return await bus.call(Message(
+            destination=BLUEZ, path=path, interface="org.freedesktop.DBus.Properties", member="Set",
+            signature="ssv", body=["org.bluez.Device1", "PreferredBearer", Variant("s", value)],
+        ))
+
+    reply = await set_bearer(bearer)
+    if reply.message_type == MessageType.ERROR:
+        log.warning("Could not prefer %s. Using the BlueZ default (%s)", bearer, reply.error_name)
+    try:
+        yield
+    finally:
+        if reply.message_type != MessageType.ERROR:
+            restored = await set_bearer(previous)
+            if restored.message_type == MessageType.ERROR:
+                log.warning("Could not restore the Bluetooth bearer (%s)", restored.error_name)
+
+
+@asynccontextmanager
+async def prefer_le(device):
+    """Keep Device1.Connect from opening audio for an unpaired BLE controller."""
+    details = getattr(device, "details", None)
+    path = details.get("path") if isinstance(details, dict) else None
+    props = details.get("props", {}) if path else {}
+    if (not path or not _on_adapter(path) or not props.get("PreferredBearer")
+            or props.get("Paired") or props.get("Bonded") or props.get("Connected")):
+        yield
+        return
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        async with _prefer_bearer(bus, path, props, "le"):
+            yield
+    finally:
+        bus.disconnect()
+
+
+async def _pair_audio(bus, path, props, timeout):
+    """Use a temporary agent only on the bus making this explicit pairing request."""
+    agent = "/partybox/agent"
+    registered = await bus.call(Message(
+        destination=BLUEZ, path="/org/bluez", interface="org.bluez.AgentManager1", member="RegisterAgent",
+        signature="os", body=[agent, "NoInputNoOutput"],
+    ))
+    if registered.message_type == MessageType.ERROR:
+        return _error("RegisterAgent", registered)
+
+    def authorize(msg):
+        if (msg.message_type != MessageType.METHOD_CALL or msg.sender != registered.sender
+                or msg.path != agent or msg.interface != "org.bluez.Agent1"):
+            return None
+        if msg.member in ("Cancel", "Release"):
+            return Message.new_method_return(msg)
+        if msg.body[:1] == [path] and msg.member in ("RequestAuthorization", "RequestConfirmation", "AuthorizeService"):
+            return Message.new_method_return(msg)
+        return Message.new_error(msg, "org.bluez.Error.Rejected", "Unexpected pairing request")
+
+    bus.add_message_handler(authorize)
+    async with _prefer_bearer(bus, path, props, "bredr"):
+        reply = await asyncio.wait_for(bus.call(Message(
+            destination=BLUEZ, path=path, interface="org.bluez.Device1", member="Pair",
+        )), timeout)
+    if reply.message_type == MessageType.ERROR and "AlreadyExists" not in reply.error_name:
+        return _error("Pair", reply)
+    return None
+
+
+async def pair(address, timeout=30.0):
+    """Pair and trust a speaker for Classic audio. Closing this bus releases its agent."""
     if MessageBus is None:
         return "BlueZ not available"
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
@@ -150,17 +245,14 @@ async def pair(address, timeout=30.0):
             await _discovery(bus, False)
             if path is None:
                 return "speaker not found; is it in pairing mode?"
-        if not props.get("Paired"):
-            reply = await asyncio.wait_for(bus.call(Message(
-                destination=BLUEZ, path=path, interface="org.bluez.Device1", member="Pair",
-            )), timeout)
-            if reply.message_type == MessageType.ERROR and "AlreadyExists" not in reply.error_name:
-                return f"{reply.error_name}: {reply.body[0] if reply.body else ''}".rstrip(": ")
-        await bus.call(Message(
+        if not (props.get("Bonded") or props.get("Paired")):
+            if err := await _pair_audio(bus, path, props, timeout):
+                return err
+        reply = await bus.call(Message(
             destination=BLUEZ, path=path, interface="org.freedesktop.DBus.Properties", member="Set",
             signature="ssv", body=["org.bluez.Device1", "Trusted", Variant("b", True)],
         ))
-        return None
+        return _error("Trusted", reply) if reply.message_type == MessageType.ERROR else None
     except asyncio.TimeoutError:
         return "timed out; is the speaker in pairing mode?"
     finally:
@@ -235,24 +327,27 @@ async def dump_device(address):
 
 
 async def link_state(address):
-    """{"connected": ACL up, "audio": an A2DP transport exists, "has_a2dp": speaker offers A2DP}."""
+    """Report the host's audio link separately from a control-only LE connection."""
     if MessageBus is None:
         return None
     bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
     try:
-        reply = await bus.call(Message(
-            destination=BLUEZ, path="/", interface="org.freedesktop.DBus.ObjectManager", member="GetManagedObjects",
-        ))
-        for path, ifaces in reply.body[0].items():
+        objects = await _objects(bus)
+        for path, ifaces in objects.items():
             dev = ifaces.get("org.bluez.Device1")
             if dev and _on_adapter(path) and dev["Address"].value.upper() == address.upper():
                 audio = any(p.startswith(path + "/") and "org.bluez.MediaTransport1" in i
-                            for p, i in reply.body[0].items())
-                uuids = dev["UUIDs"].value if "UUIDs" in dev else []
+                            for p, i in objects.items())
+                props = {k: v.value for k, v in dev.items()}
+                classic = ifaces.get("org.bluez.Bearer.BREDR1", {}).get("Connected")
                 return {
-                    "connected": bool(dev["Connected"].value),
+                    "connected": props["Connected"],
                     "audio": audio,
-                    "has_a2dp": any(u.startswith("0000110b") for u in uuids),
+                    "has_a2dp": any(u.startswith("0000110b") for u in props.get("UUIDs", [])),
+                    "product_id": advertised_product(props),
+                    "ble": _advertises_le(props),
+                    "paired": bool(props.get("Paired") or props.get("Bonded")),
+                    "classic": classic.value if classic else audio,
                 }
         return None
     finally:
@@ -280,8 +375,33 @@ async def paired_devices(speaker_uuids):
                 continue
             name, partybox, speaker = _looks_like_speaker(props, speaker_uuids)
             if speaker:
-                found.append({"address": props["Address"], "name": name, "partybox": partybox})
+                found.append({"address": props["Address"], "name": name, "partybox": partybox,
+                              "product_id": advertised_product(props)})
         return found
+    finally:
+        bus.disconnect()
+
+
+async def media_control(address, action):
+    """Send AVRCP to the player on the selected Bluetooth device."""
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        objects = await _objects(bus)
+        for path, interfaces in objects.items():
+            device = interfaces.get("org.bluez.Device1")
+            if not device or not _on_adapter(path) or device["Address"].value.upper() != address.upper():
+                continue
+            control = interfaces.get("org.bluez.MediaControl1")
+            if not control or "Player" not in control:
+                continue
+            reply = await bus.call(Message(
+                destination=BLUEZ, path=control["Player"].value,
+                interface="org.bluez.MediaPlayer1", member=action.capitalize(),
+            ))
+            if reply.message_type == MessageType.ERROR:
+                raise RuntimeError(_error(action, reply))
+            return True
+        return False
     finally:
         bus.disconnect()
 
@@ -294,7 +414,9 @@ async def disconnect(address):
     try:
         path, _ = await _find_device(bus, address)
         if path:
-            await bus.call(Message(destination=BLUEZ, path=path, interface="org.bluez.Device1", member="Disconnect"))
+            reply = await bus.call(Message(destination=BLUEZ, path=path, interface="org.bluez.Device1", member="Disconnect"))
+            if reply.message_type == MessageType.ERROR and reply.error_name != "org.bluez.Error.NotConnected":
+                raise RuntimeError(_error("Disconnect", reply))
     finally:
         bus.disconnect()
 

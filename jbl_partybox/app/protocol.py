@@ -40,6 +40,8 @@ REQ_POWER_OFF = 0x03
 REQ_DEV_INFO = 0x11
 RESP_DEV_INFO = 0x12
 SET_DEV_INFO = 0x13
+REQ_LIGHT_INFO = 0x31
+RESP_LIGHT_INFO = 0x32
 SET_LIGHT_INFO = 0x33
 REQ_PLAYER_INFO = 0x41
 RESP_PLAYER_INFO = 0x42
@@ -83,22 +85,27 @@ TOK_VOLUME_BOOST = 0x54
 TOK_LOCK_PANEL = 0x55
 TOK_DEVICE_NAME = 0xC1
 
-# Light tokens (SET_LIGHT_INFO)
+# Light tokens (SET_LIGHT_INFO / RESP_LIGHT_INFO)
 LIGHT_PATTERN = 0x31
 LIGHT_COLOR = 0x32
-LIGHT_LOOP = 0x36
+FLASH_TOKENS = {"flash_constant": 0x33, "flash_music": 0x34, "flash_selective": 0x35}
+LIGHT_COLOR_LOCK = 0x36
+LIGHT_TOGGLES = {**FLASH_TOKENS, "light_color_lock": LIGHT_COLOR_LOCK}
+LIGHT_FIELDS = {token: name for name, token in LIGHT_TOGGLES.items()}
 LIGHT_MAIN_SWITCH = 0x99
 
 VOLUME_MAX = 32
 PLAY_PAUSE, PLAY_PLAY, PLAY_PREV, PLAY_NEXT = 1, 2, 3, 4
 PLAYER_STATUS = {0: "off", 1: "paused", 2: "playing", 3: "prev", 4: "next"}
 AUDIO_SOURCES = {0: "none", 1: "bluetooth", 2: "aux", 3: "usb", 4: "optical", 7: "usb_audio"}
+PB310_INPUTS = {AUDIO_SOURCES[code]: code for code in (1, 2, 3)}
 BASS_BOOST_LEVELS = {0: "off", 1: "boost_1", 2: "boost_2"}
 EQ_CUSTOM_CATEGORY = 0xC1
 LIGHT_PATTERNS = {
     1: "Rock", 2: "Neon", 3: "Club", 4: "Flow", 5: "Ripple", 6: "Cross", 7: "Flash",
     9: "Loop", 10: "Bounce", 11: "Trim", 12: "Switch", 13: "Freeze",
 }
+PB310_PATTERNS = {i: LIGHT_PATTERNS[i] for i in (1, 2, 3, 4, 5)}
 
 # The app sends EQ band levels -2..+2 as bytes 4..0 (EQFragment.mapCustomLevelToBandValues)
 _EQ_LEVEL_TO_BYTE = {-2: 4, -1: 3, 0: 2, 1: 1, 2: 0}
@@ -142,6 +149,10 @@ def req_simple_eq():
 
 def req_feedback_tone():
     return frame(REQ_FEEDBACK_TONE)
+
+
+def req_light_info():
+    return frame(REQ_LIGHT_INFO)
 
 
 def heartbeat():
@@ -191,9 +202,17 @@ def set_lock_panel(on, dev_idx=0):
     return _token_cmd(SET_DEV_INFO, TOK_LOCK_PANEL, 1 if on else 0, dev_idx)
 
 
+def device_name(name):
+    return name.encode("utf-8")[:16].decode("utf-8", "ignore")
+
+
 def set_device_name(name, dev_idx=0):
-    raw = name.encode("utf-8")[:16]
+    raw = device_name(name).encode("utf-8")
     return frame(SET_DEV_INFO, [dev_idx, TOK_DEVICE_NAME, len(raw), *raw])
+
+
+def set_audio_source(source, dev_idx=0):
+    return _token_cmd(SET_DEV_INFO, TOK_AUDIO_SOURCE, PB310_INPUTS[source], dev_idx)
 
 
 def set_light_switch(on, dev_idx=0):
@@ -205,7 +224,11 @@ def set_light_pattern(pattern_id, dev_idx=0):
 
 
 def set_light_color(r, g, b, dev_idx=0):
-    return frame(SET_LIGHT_INFO, [dev_idx, LIGHT_LOOP, 1, 1, LIGHT_COLOR, 3, r & 0xFF, g & 0xFF, b & 0xFF])
+    return frame(SET_LIGHT_INFO, [dev_idx, LIGHT_COLOR_LOCK, 1, 1, LIGHT_COLOR, 3, r & 0xFF, g & 0xFF, b & 0xFF])
+
+
+def set_light_toggle(name, on, dev_idx=0):
+    return _token_cmd(SET_LIGHT_INFO, LIGHT_TOGGLES[name], 1 if on else 0, dev_idx)
 
 
 def power_off():
@@ -251,14 +274,20 @@ def parse_battery(b):
     return {"battery": b & 0x7F, "charging": bool(b & 0x80), "ac_powered": False}
 
 
-def parse_player_info(payload):
-    """payload = <dev_idx> then <token> <len> <value...> repeated."""
-    out = {}
-    i = 1
+def _tokens(payload, i=1):
+    """Skip the device index unless the report starts directly with a token."""
     while i + 2 <= len(payload):
         tok, ln = payload[i], payload[i + 1]
-        val = payload[i + 2:i + 2 + ln]
-        i += 2 + ln
+        i += 2
+        if i + ln > len(payload):
+            break
+        yield tok, payload[i:i + ln]
+        i += ln
+
+
+def parse_player_info(payload):
+    out = {}
+    for tok, val in _tokens(payload):
         num = int.from_bytes(val, "big") if val else 0
         if tok == TOK_PLAY:
             out["player_status"] = PLAYER_STATUS.get(num, num)
@@ -280,11 +309,7 @@ def parse_player_info(payload):
 def parse_device_info(payload):
     """payload = <dev_idx> then <token> <len> <value...> repeated (as seen from a PartyBox over GATT)."""
     out = {}
-    i = 1
-    while i + 1 < len(payload):
-        tok, ln = payload[i], payload[i + 1]
-        val = payload[i + 2:i + 2 + ln]
-        i += 2 + ln
+    for tok, val in _tokens(payload):
         if not val:
             continue
         if tok == TOK_PRODUCT_ID:
@@ -310,6 +335,19 @@ def parse_device_info(payload):
     return out
 
 
+def parse_light_info(payload):
+    out = {}
+    for tok, val in _tokens(payload):
+        if tok == LIGHT_PATTERN and len(val) == 1:
+            out["light_pattern"] = val[0]
+            out["light_on"] = val[0] != 0
+        elif tok == LIGHT_COLOR and len(val) == 3:
+            out["light_color"] = "#" + val.hex()
+        elif tok in LIGHT_FIELDS and len(val) == 1:
+            out[LIGHT_FIELDS[tok]] = bool(val[0])
+    return out
+
+
 def parse_simple_eq(payload):
     """payload = <dev_idx> <category> <status> <bass> <mid> <treble>"""
     if len(payload) < 6:
@@ -325,31 +363,40 @@ def parse_simple_eq(payload):
 
 def parse_feature_info(payload):
     """payload = <token> <len> <value> repeated, with no device index (ReqDevFeatureInfoCommand)."""
-    features = {}
-    i = 0
-    while i + 1 < len(payload):
-        tok, ln = payload[i], payload[i + 1]
-        val = payload[i + 2:i + 2 + ln]
-        i += 2 + ln
+    out = {"features": {}}
+    for tok, val in _tokens(payload, 0):
         if tok in FEATURE_TOKENS and val:
-            features[FEATURE_TOKENS[tok]] = val[0] == 1
-    return {"features": features}
+            out["features"][FEATURE_TOKENS[tok]] = val[0] == 1
+        elif tok == 0xA1 and len(val) == 3:
+            out["firmware"] = ".".join(str(b) for b in val)
+    return out
 
 
 def product_info(product_id):
     """The model table entry for a device-info product id, in either byte order."""
     pid = (product_id or "").lower()
-    return PRODUCTS.get(pid) or PRODUCTS.get(pid[2:4] + pid[0:2])
+    if len(pid) == 4:
+        return PRODUCTS.get(pid) or PRODUCTS.get(pid[2:] + pid[:2])
+    return None
+
+
+def is_310(product_id):
+    return product_info(product_id) == PRODUCTS["1f5d"]
 
 
 def capabilities(state):
-    """Which optional controls to offer. A control only goes away on evidence that it's unsupported."""
+    """Keep existing controls unless ruled out. Offer new ones only on verified models."""
     caps = {name: True for name in ("eq", "feedback_tone", "volume_boost", "lock_panel", "rename", "power_off")}
     product = product_info(state.get("product_id"))
     if product:
         caps["power_off"], caps["rename"] = product[1], product[2]
     caps.update(state.get("features") or {})
     caps["model"] = product[0] if product else None
+    pb310 = product == PRODUCTS["1f5d"]
+    caps["light_patterns"] = PB310_PATTERNS if pb310 else LIGHT_PATTERNS
+    caps["audio_sources"] = list(PB310_INPUTS) if pb310 else []
+    for name in LIGHT_TOGGLES:
+        caps[name] = pb310
     return caps
 
 
@@ -359,6 +406,8 @@ def parse_frame(cmd, payload):
         return parse_player_info(payload)
     if cmd == RESP_DEV_INFO:
         return parse_device_info(payload)
+    if cmd == RESP_LIGHT_INFO:
+        return parse_light_info(payload)
     if cmd == RET_FEATURE_INFO:
         return parse_feature_info(payload)
     if cmd == RET_BASS_BOOST and payload:
