@@ -4,6 +4,16 @@
 
 ### Playback
 
+- Set the Bluetooth output volume directly and avoid applying Cast volume twice.
+  Use 0–100% in the panel and the existing MQTT volume entity. Update automations
+  using speaker steps. The raw `volume/set` topic still accepts 0–32.
+- Route play and pause to Cast, local Music Assistant AirPlay or the available
+  Bluetooth player. Keep speaker commands for control-only links and other sources.
+  Show the sender's title and artist when available and clear ended sessions.
+- Make **Disconnect** close the host Bluetooth link, stop streams and remove
+  advertisements even during playback. Keep the pairing. Wait for the ATT reader
+  to exit before closing its socket so the next Bluetooth operation can complete.
+
 - Advertise the selected PartyBox by name as a network speaker. AirPlay and Cast
   are independent options, both off by default. MQTT and Bluetooth control work
   with both receivers disabled.

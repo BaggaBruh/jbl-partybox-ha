@@ -63,8 +63,13 @@ async def post_connect(request):
 
 
 async def post_disconnect(request):
-    await request.app["mgr"].disconnect()
-    return web.json_response({"ok": True})
+    try:
+        await request.app["mgr"].disconnect(host=True)
+        return web.json_response({"ok": True})
+    except Exception as exc:
+        reason = str(exc) or type(exc).__name__
+        logging.warning("Bluetooth disconnect failed: %s", reason)
+        return web.json_response({"error": reason}, status=500)
 
 
 async def post_adapter(request):
@@ -177,7 +182,8 @@ async def on_startup(app):
     await mgr.refresh_paired()
     await mgr.refresh_health()
     app["tasks"] = [asyncio.create_task(mgr.health_loop())]
-    for name, enabled in (("MQTT", opts.get("mqtt_discovery", True)), ("AirPlay", opts.get("airplay")),
+    for name, enabled in (("MQTT", opts.get("mqtt_discovery", True)), ("Audio", True),
+                          ("AirPlay", opts.get("airplay")),
                           ("Cast", opts.get("cast"))):
         if enabled:
             mgr.services[name] = "starting"

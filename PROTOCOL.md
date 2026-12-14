@@ -87,9 +87,14 @@ Generic acknowledgement from the speaker: `AA 00 02 <cmd> <status>` (status `00`
 
 ### Player (verified)
 
+With a Bluetooth audio output the panel and MQTT set its volume directly.
+The frames below still work for control-only connections and other inputs.
+Play and pause go to the active receiver or a BlueZ media player when available.
+A speaker with a second Bluetooth source can report playback status without a track title.
+
 | Action | Frame |
 |---|---|
-| Set volume (0–32; the app's slider max is 32) | `AA 43 04 <i> 42 01 <vol>` |
+| Set speaker volume (0–32 steps) | `AA 43 04 <i> 42 01 <vol>` |
 | Primary / secondary volume (stereo pair of different models) | `AA 43 04 <i> 46 01 <vol>` / `… 47 01 <vol>` |
 | Mute on/off | `AA 43 04 <i> 43 01 <01/00>` |
 | Pause / play / previous / next | `AA 43 04 <i> 41 01 <01/02/03/04>` |

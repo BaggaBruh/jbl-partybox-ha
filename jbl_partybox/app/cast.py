@@ -69,8 +69,9 @@ class Receiver:
     def __init__(self, sink, playback):
         self.sink = sink
         self.playback = playback
+        self.output = playback.output
         self.clients = {}
-        self.volume = {"level": 0.5, "muted": False, "controlType": "attenuation"}
+        self.volume = {"level": playback.volume, "muted": False, "controlType": "attenuation"}
         self.app = None
         self.session = None
         self.player = None
@@ -80,6 +81,15 @@ class Receiver:
         self.position = 0
         self.started = 0
         self.reason = None
+
+    @property
+    def track(self):
+        metadata = self.media.get("metadata") if self.media else None
+        if not isinstance(metadata, dict):
+            return "", ""
+        title = metadata.get("title") or metadata.get("songName")
+        artist = metadata.get("artist")
+        return (title if isinstance(title, str) else "", artist if isinstance(artist, str) else "")
 
     def status(self, namespace):
         if namespace == RECEIVER:
@@ -115,14 +125,15 @@ class Receiver:
         for writer in self.clients:
             self.send(writer, namespace, status, request_id if writer is requester else None)
 
-    def gain(self):
-        if self.state == "PAUSED":
-            return None
-        return 0 if self.volume["muted"] else self.volume["level"]
+    async def update(self, pulse):
+        if self.volume["level"] != self.playback.volume:
+            self.volume["level"] = self.playback.volume
+            self.broadcast(RECEIVER)
 
     def control(self):
         if self.player and self.player.returncode is None:
-            self.player.stdin.write((json.dumps(self.gain()) + "\n").encode())
+            gain = None if self.state == "PAUSED" else int(not self.volume["muted"])
+            self.player.stdin.write((json.dumps(gain) + "\n").encode())
 
     async def stop(self, reason="CANCELLED"):
         self.playback.release(self)
@@ -174,6 +185,16 @@ class Receiver:
         self.started, self.state = time.monotonic(), "PLAYING"
         self.control()
 
+    async def transport(self, action, requester=None, request_id=None):
+        if action == "pause" and self.state == "PLAYING":
+            self.position += time.monotonic() - self.started
+            self.state = "PAUSED"
+            self.control()
+            self.playback.release(self, paused=True)
+        elif action == "play" and self.state == "PAUSED":
+            await self.play()
+        self.broadcast(MEDIA, requester, request_id)
+
     async def command(self, writer, msg, data):
         ns, action, rid = msg.namespace, data.get("type"), data.get("requestId")
         if ns == RECEIVER:
@@ -193,9 +214,10 @@ class Receiver:
             elif action == "SET_VOLUME":
                 value = data["volume"]
                 if "level" in value:
+                    if self.output != self.playback.output:
+                        return
                     level = float(value["level"])
-                    if not 0 <= level <= 1:
-                        raise ValueError
+                    await self.playback.set_volume(level)
                     self.volume["level"] = level
                 if "muted" in value:
                     self.volume["muted"] = bool(value["muted"])
@@ -223,14 +245,14 @@ class Receiver:
                 return
             elif action == "STOP":
                 await self.stop()
-            elif action == "PAUSE" and self.state == "PLAYING":
-                self.position += time.monotonic() - self.started
-                self.state = "PAUSED"
-                self.control()
-                self.playback.release(self)
-            elif action == "PLAY" and self.state == "PAUSED":
-                await self.play()
-            elif action not in ("GET_STATUS", "PLAY", "PAUSE"):
+            elif action == "PLAY" and isinstance(data.get("customData"), dict) and "metadata" in data["customData"]:
+                # Music Assistant refreshes radio metadata with PLAY, even while paused.
+                if self.media:
+                    self.media["metadata"] = data["customData"]["metadata"]
+            elif action in ("PAUSE", "PLAY"):
+                await self.transport(action.lower(), writer, rid)
+                return
+            elif action != "GET_STATUS":
                 self.send(writer, ns, {"type": "INVALID_REQUEST", "reason": "INVALID_COMMAND"}, rid)
                 return
         else:

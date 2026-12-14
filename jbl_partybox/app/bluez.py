@@ -382,6 +382,30 @@ async def paired_devices(speaker_uuids):
         bus.disconnect()
 
 
+async def media_control(address, action):
+    """Send AVRCP to the player on the selected Bluetooth device."""
+    bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
+    try:
+        objects = await _objects(bus)
+        for path, interfaces in objects.items():
+            device = interfaces.get("org.bluez.Device1")
+            if not device or not _on_adapter(path) or device["Address"].value.upper() != address.upper():
+                continue
+            control = interfaces.get("org.bluez.MediaControl1")
+            if not control or "Player" not in control:
+                continue
+            reply = await bus.call(Message(
+                destination=BLUEZ, path=control["Player"].value,
+                interface="org.bluez.MediaPlayer1", member=action.capitalize(),
+            ))
+            if reply.message_type == MessageType.ERROR:
+                raise RuntimeError(_error(action, reply))
+            return True
+        return False
+    finally:
+        bus.disconnect()
+
+
 async def disconnect(address):
     """Device1.Disconnect, which also aborts a host connect still in progress."""
     if MessageBus is None:
@@ -390,7 +414,9 @@ async def disconnect(address):
     try:
         path, _ = await _find_device(bus, address)
         if path:
-            await bus.call(Message(destination=BLUEZ, path=path, interface="org.bluez.Device1", member="Disconnect"))
+            reply = await bus.call(Message(destination=BLUEZ, path=path, interface="org.bluez.Device1", member="Disconnect"))
+            if reply.message_type == MessageType.ERROR and reply.error_name != "org.bluez.Error.NotConnected":
+                raise RuntimeError(_error("Disconnect", reply))
     finally:
         bus.disconnect()
 

@@ -36,9 +36,10 @@ def _switch(obj, name, key, icon, action=None, needs_state=True):
 # (component, object id, config, action, state key required before publishing (or None))
 ENTITIES = [
     ("number", "volume", {
-        "name": "Volume", "icon": "mdi:volume-high", "min": 0, "max": p.VOLUME_MAX, "step": 1,
-        "mode": "slider", "value_template": "{{ value_json.volume | default('') }}",
-    }, "volume", "volume"),
+        "name": "Volume", "icon": "mdi:volume-high", "min": 0, "max": 100, "step": 1,
+        "mode": "slider", "unit_of_measurement": "%",
+        "value_template": "{{ value_json.volume_percent | default('') }}",
+    }, "volume_percent", "volume_percent"),
     _switch("mute", "Mute", "muted", "mdi:volume-off", "mute"),
     ("button", "play", {"name": "Play", "icon": "mdi:play"}, "play", None),
     ("button", "pause", {"name": "Pause", "icon": "mdi:pause"}, "pause", None),
@@ -199,7 +200,7 @@ class MqttBridge:
         if not mgr.address:
             return
         sid = _speaker_id(mgr.address)
-        state = dict(mgr.state)
+        state = mgr.reported_state()
         connected = mgr.status == "connected"
         # Other speakers we published before are now offline
         for other in self._known_ids - {sid}:
@@ -250,7 +251,9 @@ class MqttBridge:
                 if component != "button":
                     full["state_topic"] = f"{base}/state"
                 if action:
-                    full["command_topic"] = f"{base}/{obj}/set"
+                    # Keep the old raw volume topic in speaker steps.
+                    command = "volume_percent" if obj == "volume" else obj
+                    full["command_topic"] = f"{base}/{command}/set"
             await self._discover(client, sid, component, obj, full)
 
         await client.publish(f"{base}/state", json.dumps(state), retain=True)
@@ -306,8 +309,8 @@ class MqttBridge:
     async def _command(self, obj, payload):
         mgr, s = self.mgr, self.mgr.state
         on = payload.upper() == "ON"
-        if obj == "volume":
-            await mgr.action("volume", int(float(payload)))
+        if obj in ("volume", "volume_percent"):
+            await mgr.action(obj, int(float(payload)))
         elif obj == "audio_source":
             await mgr.action("audio_source", payload)
         elif obj == "bass_boost":

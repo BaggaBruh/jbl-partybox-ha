@@ -23,18 +23,41 @@ class Playback:
 
     def __init__(self):
         self.lock = asyncio.Lock()
-        self.owner = None
+        self.owner = self.paused = None
         self.session = 0
+        self.output = self.sink = self.pulse = None
+        self.changed = asyncio.Event()
+
+    def update(self, pulse, sink, output):
+        self.pulse, self.sink, self.output = pulse, sink, output
+        self.changed.set()
+        self.changed = asyncio.Event()
+
+    @property
+    def volume(self):
+        return min(1.0, self.sink.volume.value_flat)
+
+    async def set_volume(self, level):
+        if self.sink is None:
+            raise RuntimeError("Bluetooth audio output disconnected.")
+        if not 0 <= level <= 1:
+            raise ValueError("Volume must be between 0 and 100%.")
+        async with asyncio.timeout(3):
+            await self.pulse.volume_set_all_chans(self.sink, level)
 
     async def take(self, receiver):
         if self.owner is not None and self.owner is not receiver:
             await self.owner.interrupt()
-        self.owner = receiver
+        self.owner, self.paused = receiver, None
         self.session += 1
 
-    def release(self, receiver):
+    def release(self, receiver, *, paused=False):
         if self.owner is receiver:
             self.owner = None
+            if paused:
+                self.paused = receiver
+        if not paused and self.paused is receiver:
+            self.paused = None
 
 
 class Output(NamedTuple):
@@ -63,7 +86,7 @@ def lan_address():
 
 
 def target(mgr, sinks):
-    address = mgr.address or mgr.autoconnect_target()
+    address = mgr.audio_address
     if not address or (address not in mgr.known and not mgr.paired.get(address, {}).get("partybox")):
         return None
     for sink in sinks:
@@ -73,8 +96,7 @@ def target(mgr, sinks):
         if (props.get("bluetooth.protocol") == "a2dp_sink"
                 and props.get("device.string", "").upper() == address.upper()
                 and bluez._on_adapter(props.get("bluez.path", ""))):
-            name = mgr.state.get("name") or sink.description or mgr.device_name(address)
-            return Output(sink.name, sink.index, name, address)
+            return sink
     return None
 
 
@@ -104,6 +126,7 @@ async def _advertise(backend, selected, playback):
     ip = await asyncio.to_thread(lan_address)
     async with backend.receiver(ip, selected, playback) as (info, worker):
         async with AsyncZeroconf(interfaces=[ip], ip_version=IPVersion.V4Only) as zc:
+            worker.discovery = zc
             announcements = await zc.async_register_service(info)
             try:
                 yield worker
@@ -113,67 +136,85 @@ async def _advertise(backend, selected, playback):
                 await goodbyes
 
 
-async def _monitor(mgr, name, backend, pulse):
+async def _monitor(mgr, pulse):
+    """One PulseAudio subscription drives both receivers and the volume control."""
+    playback = mgr.playback
     changed = asyncio.Event()
     watcher = asyncio.create_task(_watch_outputs(pulse, changed))
-
-    async def output():
-        changed.clear()
-        async with asyncio.timeout(5):
-            return target(mgr, await pulse.sink_list())
-
-    async def wait_for_change():
-        # Check speaker selection and receiver health even without PulseAudio events.
-        if watcher.done():
-            await watcher
-            raise RuntimeError("Lost the PulseAudio subscription.")
-        try:
-            await asyncio.wait_for(changed.wait(), 2)
-        except TimeoutError:
-            pass
-
+    previous = None
     try:
         while True:
-            selected = await output()
-            if not selected:
-                await mgr.service_status(name, "waiting for the selected speaker's Bluetooth audio output (A2DP).",
-                                         warning=True)
-                await wait_for_change()
-                continue
-            async with _advertise(backend, selected, mgr.playback) as worker:
-                previous = None
-                while await output() == selected:
-                    await mgr.service_status(name, "ready")
-                    if name == "AirPlay":
-                        await worker.update(pulse)
-                    if mgr.playback.owner is worker:
-                        previous = await _select_input(mgr, name, selected, previous)
-                    else:
-                        previous = None
-                    await wait_for_change()
+            changed.clear()
+            if watcher.done():
+                await watcher
+                raise RuntimeError("Lost the PulseAudio subscription.")
+            async with asyncio.timeout(5):
+                sink = target(mgr, await pulse.sink_list())
+            output = None
+            if sink:
+                address = mgr.audio_address
+                name = mgr.state.get("name") or sink.description or mgr.device_name(address)
+                output = Output(sink.name, sink.index, name, address)
+            playback.update(pulse, sink, output)
+            receiver = playback.owner or playback.paused
+            current = (output, playback.volume if sink else None, sink.state if sink else None,
+                       playback.owner, playback.paused, receiver.track if receiver else None)
+            if current != previous:
+                previous = current
+                await mgr._emit_state()
+            try:
+                # Speaker selection and receiver health can change without a PulseAudio event.
+                await asyncio.wait_for(changed.wait(), 2)
+            except TimeoutError:
+                pass
     finally:
+        playback.update(None, None, None)
         watcher.cancel()
         await asyncio.gather(watcher, return_exceptions=True)
 
 
-async def run(mgr, name):
-    from pulsectl_asyncio import PulseAsync
+async def _serve(mgr, name, backend):
+    playback = mgr.playback
+    while True:
+        selected = playback.output
+        if not selected:
+            await mgr.service_status(name, "waiting for the selected speaker's Bluetooth audio output (A2DP).",
+                                     warning=True)
+            await playback.changed.wait()
+            continue
+        async with _advertise(backend, selected, playback) as worker:
+            previous = None
+            while playback.output == selected:
+                changed = playback.changed
+                await mgr.service_status(name, "ready")
+                await worker.update(playback.pulse)
+                if playback.owner is worker:
+                    previous = await _select_input(mgr, name, selected, previous)
+                else:
+                    previous = None
+                await changed.wait()
 
-    if name == "AirPlay":
-        import airplay as backend
-    else:
-        import cast as backend
+
+async def run(mgr, name):
     if mgr.playback is None:
         mgr.playback = Playback()
-    await asyncio.to_thread(backend.check)
+    if name == "Audio":
+        from pulsectl_asyncio import PulseAsync
+    else:
+        if name == "AirPlay":
+            import airplay as backend
+        else:
+            import cast as backend
+        await asyncio.to_thread(backend.check)
     while True:
         try:
-            with PulseAsync("PartyBox " + name, server=PULSE_SERVER) as pulse:
-                try:
+            if name != "Audio":
+                await _serve(mgr, name, backend)
+            else:
+                with PulseAsync("PartyBox", server=PULSE_SERVER) as pulse:
                     await pulse.connect(timeout=5)
-                except Exception as exc:
-                    raise RuntimeError("Cannot reach Home Assistant audio. Check PulseAudio.") from exc
-                await _monitor(mgr, name, backend, pulse)
+                    await mgr.service_status(name, "ready")
+                    await _monitor(mgr, pulse)
         except Exception as exc:
             reason = str(exc) or type(exc).__name__
             await mgr.service_status(name, f"unavailable. {reason} Retrying in 15 s.", warning=True)

@@ -24,7 +24,7 @@
 
 ## Features
 
-- 🎚️ **Sound**: volume (0–32), mute, bass boost, 3-band custom EQ
+- 🎚️ **Sound**: volume (0–100%), mute, bass boost, 3-band custom EQ
 - ⏯️ **Playback**: play, pause, next, previous, with song, artist and status
 - 📶 **Network speaker** via AirPlay and Cast, with Bluetooth audio to the PartyBox
 - 💡 **Light show** supports on/off, 12 patterns and any RGB colour
@@ -109,6 +109,12 @@ Settings → Devices & services → MQTT.
 Everything except **Connected** is unavailable while the speaker is disconnected. Raw topics
 live under `partybox/<mac>/…`.
 
+**Volume** now uses 0–100% in the panel and the same Home Assistant number entity.
+Update automations that set speaker steps directly through that entity (16 becomes 50%).
+The raw `volume/set` topic still takes 0–32. Use `volume_percent/set` for percentages.
+**Disconnect** stops the app's streams, withdraws both receivers and disconnects
+the host from the speaker. Pairing is preserved.
+
 <details>
 <summary><b>Example automation:</b> set the volume when the speaker connects</summary>
 
@@ -124,7 +130,7 @@ automation:
         target:
           entity_id: number.living_room_volume
         data:
-          value: 16
+          value: 50
 ```
 
 Entity IDs follow your speaker's name; check them under the MQTT device.

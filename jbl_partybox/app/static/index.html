@@ -175,8 +175,8 @@
       </div>
       <div class="vol">
         <button id="mute" title="Mute">&#128266;</button>
-        <input type="range" id="volume" min="0" max="32" value="0">
-        <output id="volout">0</output>
+        <input type="range" id="volume" min="0" max="100" value="0">
+        <output id="volout">0%</output>
       </div>
     </div>
   </section>
@@ -297,7 +297,7 @@ function render() {
   $("#status").textContent = status; $("#status").className = "pill " + (status === "pairing" ? "connecting" : status);
   renderBluetooth();
   $("#receivers").textContent = Object.entries(snap.services || {})
-    .filter(([name]) => name !== "MQTT").map(([name, status]) => name + ": " + status).join(" · ");
+    .filter(([name, status]) => name !== "MQTT" && (name !== "Audio" || status !== "ready")).map(([name, status]) => name + ": " + status).join(" · ");
   const caps = snap.capabilities || {};
   $$("[data-cap]").forEach((el) => (el.hidden = caps[el.dataset.cap] === false));
   const currentName = snap.devices.find((d) => d.address === snap.address)?.name;
@@ -351,7 +351,10 @@ function render() {
   $("#song").textContent = s.song || (connected ? "—" : "");
   $("#artist").textContent = s.artist || "";
   $("#playpause").innerHTML = s.player_status === "playing" ? "&#10074;&#10074;" : "&#9654;";
-  if (!dragging && s.volume != null) { $("#volume").value = s.volume; $("#volout").textContent = s.volume; }
+  if (!dragging && s.volume_percent != null) {
+    vol.value = s.volume_percent;
+    $("#volout").textContent = vol.value + "%";
+  }
   $("#mute").innerHTML = s.muted ? "&#128263;" : "&#128266;";
 
   const patterns = caps.light_patterns || meta.light_patterns || {};
@@ -502,10 +505,10 @@ $("#mute").onclick = () => act("mute", !snap.state.muted);
 let volTimer;
 const vol = $("#volume");
 vol.oninput = () => {
-  dragging = true; $("#volout").textContent = vol.value;
-  clearTimeout(volTimer); volTimer = setTimeout(() => act("volume", +vol.value), 120);
+  dragging = true; $("#volout").textContent = vol.value + "%";
+  clearTimeout(volTimer); volTimer = setTimeout(() => act("volume_percent", +vol.value), 120);
 };
-vol.onchange = () => { dragging = false; clearTimeout(volTimer); act("volume", +vol.value); };
+vol.onchange = () => { dragging = false; clearTimeout(volTimer); act("volume_percent", +vol.value); };
 
 $$("#bass button").forEach((b) => (b.onclick = () => act("bass_boost", +b.dataset.v)));
 const sendEq = () => {

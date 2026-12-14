@@ -61,6 +61,12 @@ song, artist, audio source and a **Connected** sensor. Everything except **Conne
 unavailable while the speaker is disconnected, so you can trigger on **Connected** turning on,
 for example to set a start-up volume.
 
+**Volume** uses 0–100% in the panel and the existing MQTT number entity. Adjust
+automations that set this number in speaker steps. For example, use 50 for the
+old value 16. The raw `volume/set` topic keeps its 0–32 range. With A2DP the app
+sets the selected Bluetooth output directly. Control-only connections and other
+inputs still use the speaker's own steps.
+
 The **Audio source** sensor shows the current input when the speaker reports it.
 On the 310, use **Input** in the panel or an automation to switch between Bluetooth,
 AUX and USB. The command to switch inputs on other models is unknown. The 310 also
@@ -77,7 +83,8 @@ was on AUX or USB. If the control link is down, the app logs a warning and selec
 Bluetooth when control returns during playback. An idle receiver leaves the input
 alone. On other models, select Bluetooth manually.
 
-An idle A2DP output stays available. Losing that output stops playback and withdraws
+**Disconnect** stops the receivers and disconnects the speaker from this host
+without forgetting its pairing. An idle A2DP output stays available. Losing that output stops playback and withdraws
 the advertisements. A saved player may still appear as unavailable in Home Assistant.
 Reconnecting brings the receiver back. The app never switches playback to the host's
 default speaker.
@@ -85,7 +92,9 @@ default speaker.
 When you switch between the app's receivers, the new stream stops the previous one
 before playing. Connecting a client, checking status or volume, and loading a paused
 Cast track leave the current receiver alone. A quiet passage still counts as playback.
-The app leaves other audio on the host alone. Network and Bluetooth buffering can
+Play and pause control Cast or a local Music Assistant AirPlay session. Other
+AirPlay senders may require their own controls. The panel and MQTT show titles
+and artists when supplied. The app leaves other audio on the host alone. Network and Bluetooth buffering can
 produce a noticeable delay with video.
 
 **AirPlay** uses the bundled Shairport Sync receiver. Enable it only on a trusted

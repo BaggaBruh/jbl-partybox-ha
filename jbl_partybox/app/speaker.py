@@ -88,17 +88,47 @@ class SpeakerManager:
     def auto_connect(self):
         return self.autoconnect != "off"
 
+    @property
+    def audio_address(self):
+        if self._user_disconnect:
+            return None
+        return self.address or self.autoconnect_target()
+
     def autoconnect_target(self):
         return {"off": None, "last": self._last}.get(self.autoconnect, self.autoconnect)
 
     # ---- Events ----
+
+    @property
+    def bluetooth_audio(self):
+        player = self.playback
+        if (player and player.output and player.output.address == self.audio_address
+                and self.state.get("audio_source", "bluetooth") == "bluetooth"):
+            return player
+        return None
+
+    def reported_state(self):
+        state = dict(self.state)
+        player = self.bluetooth_audio
+        # On multipoint the speaker can report the phone's level while HA's output is idle.
+        if player and (player.owner or player.paused or player.sink.state == "running"
+                       or "volume" not in state or not p.is_310(state.get("product_id"))):
+            state["volume_percent"] = round(player.volume * 100)
+        elif "volume" in state:
+            state["volume_percent"] = min(100, round(state["volume"] * 100 / p.VOLUME_MAX))
+        if player and (receiver := player.owner or player.paused):
+            state["player_status"] = "playing" if player.owner else "paused"
+            # A sender can use a signed stream URL as the title.
+            for key, text in zip(("song", "artist"), receiver.track):
+                state[key] = "" if "://" in text else text[:255]
+        return state
 
     def snapshot(self):
         return {
             "status": self.status,
             "transport": self.transport if self.status == "connected" else None,
             "address": self.address,
-            "state": self.state,
+            "state": self.reported_state(),
             "devices": self._device_list(),
             "scanning": self.scanning,
             "reconnecting": bool(self._reconnect_task and not self._reconnect_task.done()),
@@ -513,7 +543,9 @@ class SpeakerManager:
         props = ", ".join(f"{c.uuid[-4:]}:{'/'.join(c.properties)}" for c in svc.characteristics)
         await self._log("info", b"", f"characteristics {props}")
 
-    async def disconnect(self):
+    async def disconnect(self, *, host=False):
+        # _stop_connecting already disconnects a pending BlueZ connection.
+        address = self.address if host and not self._paging else None
         self._user_disconnect = True
         await self._stop_connecting()
         self._clear_hold()
@@ -521,7 +553,11 @@ class SpeakerManager:
         await self._close_link()
         self.status = "disconnected"
         self._dropped_at = None
-        await self._emit_state()
+        try:
+            if address:
+                await asyncio.wait_for(bluez.disconnect(address), 10)
+        finally:
+            await self._emit_state()
 
     def _on_disconnect(self, _client):
         # connect() handles failures that happen while it's still running
@@ -830,6 +866,25 @@ class SpeakerManager:
             raise ValueError("unsupported light pattern")
         if caps.get(name) is False:
             raise ValueError(f"unsupported action {name}")
+        if name in ("volume", "volume_percent"):
+            level = float(value) / (100 if name == "volume_percent" else p.VOLUME_MAX)
+            if player := self.bluetooth_audio:
+                await player.set_volume(level)
+                return
+            if not 0 <= level <= 1:
+                raise ValueError("Volume must be between 0 and 100%.")
+            name, value = "volume", round(level * p.VOLUME_MAX)
+        if name in ("play", "pause") and (player := self.bluetooth_audio):
+            async with player.lock:
+                if player is not self.bluetooth_audio:
+                    raise RuntimeError("Bluetooth audio output disconnected.")
+                if receiver := player.owner or player.paused:
+                    await receiver.transport(name)
+                    await self._emit_state()
+                    return
+                if await bluez.media_control(player.output.address, name):
+                    return
+            # A second Bluetooth source may be reachable only through the speaker.
         builders = {
             "volume": lambda: (p.set_volume(value), {"volume": int(value)}),
             "primary_volume": lambda: (p.set_primary_volume(value), {"primary_volume": int(value)}),
