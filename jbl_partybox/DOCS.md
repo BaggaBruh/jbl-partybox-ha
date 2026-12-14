@@ -56,14 +56,15 @@ connected during a scan.
 
 The speaker shows up under Settings → Devices & services → MQTT with entities for volume, mute,
 play/pause/next/previous, bass boost, custom EQ, the light show (on/off, colour, patterns as
-effects), feedback tones, volume boost, panel lock, power off, player status, song, artist,
-audio source and a **Connected** sensor. Everything except **Connected** is unavailable while
-the speaker is disconnected, so you can trigger on **Connected** turning on, for example to set
-a start-up volume.
+effects), feedback tones, volume boost, panel lock, power off (where supported), player status,
+song, artist, audio source and a **Connected** sensor. Everything except **Connected** is
+unavailable while the speaker is disconnected, so you can trigger on **Connected** turning on,
+for example to set a start-up volume.
 
+The **Audio source** sensor shows the current input when the speaker reports it.
 On the 310, use **Input** in the panel or an automation to switch between Bluetooth,
-AUX and USB. The **Audio source** sensor reports the current input. Colour lock and
-each white flash mode have their own switch.
+AUX and USB. The command to switch inputs on other models is unknown. The 310 also
+has separate switches for colour lock and each white flash mode.
 
 ## Playing over Wi-Fi
 

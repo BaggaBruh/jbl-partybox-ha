@@ -145,7 +145,8 @@ constant white flash, `34` music-reactive flash, `35` selective music flash, `36
 | Request feature info (verified on PB310) | `AA A1 00` → `AA A2 …` (see below) |
 
 On the 310, writing token `36` with `AA 13` changes the active input. The speaker
-reports the selected input with the same token in `AA 12`.
+reports the selected input with the same token in `AA 12`. Other models may report
+their input in `AA 12`, but we don't know which command switches it on those models.
 
 Device info (`AA 12 <len> <i>` + `<token> <len> <value>`, verified format): `31` product id,
 `32` model id, `33` battery (bit 7 charging, bits 0–6 percent, `F0` = mains without battery;

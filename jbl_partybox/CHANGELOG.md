@@ -41,7 +41,8 @@
 - Send a heartbeat on refresh, handle incomplete replies, read firmware from feature
   reports when needed and limit names to 16 UTF-8 bytes without cutting a character.
 - Document and use the 310's input command to switch between Bluetooth, AUX and USB
-  from the panel or MQTT. Read back input and name after changes.
+  from the panel or MQTT. Read back input and name after changes. The input command
+  for other models is unknown.
 - On the 310, show only Rock, Neon, Club, Flow and Ripple. Hide unsupported controls
   such as power off and reject unsupported commands. Keep other models' choices.
 - Read the 310's light state, lock a colour or cycle hues and control strobe, music and
@@ -50,8 +51,8 @@
 
 ### Home Assistant
 
-- Keep the audio source sensor alongside the new input selector. Publish the 310's
-  colour lock and flash switches. Match the effect list to the model and withdraw
+- Keep the audio source sensor. On the 310, add an input selector, colour lock and
+  flash switches. Match the effect list to the model and withdraw
   unsupported controls. Update MQTT discovery when the model, name, firmware or
   capabilities change and tolerate partial state on reconnect.
 - Support the Supervisor socket for broker credentials. Skip identical discovery

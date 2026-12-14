@@ -17,7 +17,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-dark.png">
-  <img src="docs/screenshot-light.png" width="720" alt="The PartyBox panel in Home Assistant">
+  <img src="docs/screenshot-light.png" width="720" alt="PartyBox 710 panel in Home Assistant with all 12 light patterns and the Power off button">
 </picture>
 
 </div>
@@ -27,9 +27,10 @@
 - 🎚️ **Sound**: volume (0–32), mute, bass boost, 3-band custom EQ
 - ⏯️ **Playback**: play, pause, next, previous, with song, artist and status
 - 📶 **Network speaker** via AirPlay and Cast, with Bluetooth audio to the PartyBox
-- 💡 **Light show** supports RGB colour and model-specific patterns
-- 🔊 **PartyBox 310** adds input selection, colour cycling and three white flash controls
-- ⚙️ **Speaker settings**: feedback tones, volume boost, top-panel lock, rename, power off
+- 💡 **Light show** supports on/off, 12 patterns and any RGB colour
+- 🔊 **PartyBox 310** adds input selection, colour cycling and three white flash controls.
+  The app hides **Power off** and limits the light show to five patterns only after it detects a 310.
+- ⚙️ **Speaker settings** include feedback tones, volume boost, top-panel lock, rename and power off where supported
 - 🏠 **Automations** use MQTT discovery and credentials from the Mosquitto app
 - 🔁 **Stays connected**: reconnects in about 5–10 s after drop-outs, power cycles and restarts
 - 🔀 **Speaker selection**: pair from the panel, remembered speakers, a choice of auto-connect
@@ -79,8 +80,9 @@ speaker on your local network while its A2DP output exists, including when idle.
 Disconnecting that output removes the listing and stops playback. When you switch
 between AirPlay and Cast, the new stream takes over without mixing the two.
 
-On the 310, starting a stream automatically selects the Bluetooth input when the
-control connection is available. On other models, select Bluetooth manually.
+On the 310, starting or resuming a stream selects Bluetooth automatically when the
+control connection is available. We don't know the input command for other models,
+so select Bluetooth on the speaker itself.
 
 AirPlay accepts audio without a password on the local network. Use it only on a trusted
 network. The Cast receiver accepts local audio streams from Home Assistant, Music
@@ -98,10 +100,10 @@ Settings → Devices & services → MQTT.
 | Volume, EQ bass/mid/treble | number |
 | Mute, Custom EQ, Feedback tones, Volume boost, Lock top panel | switch |
 | Bass boost (Off / Boost 1 / Boost 2) | select |
-| Input (Bluetooth, AUX or USB on the 310) | select |
+| Input (Bluetooth, AUX or USB, 310 only) | select |
 | Colour lock, Flash strobe, Flash music, Flash selective on the 310 | switch |
 | Light show (on/off, RGB, patterns as effects) | light |
-| Play, Pause, Next, Previous, Refresh, Power off | button |
+| Play, Pause, Next, Previous, Refresh, Power off (where supported) | button |
 | Player status, Song, Artist, Audio source, Battery, Charging | sensor |
 
 Everything except **Connected** is unavailable while the speaker is disconnected. Raw topics
