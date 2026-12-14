@@ -8,7 +8,6 @@ from aiohttp import WSMsgType, web
 
 import diagnostics
 import protocol as p
-from mqtt_bridge import MqttBridge
 from speaker import SpeakerManager
 
 OPTIONS_FILE = Path("/data/options.json")
@@ -17,7 +16,6 @@ PORT = 8099
 ALLOWED_CLIENTS = {"172.30.32.2", "127.0.0.1", "::1"}  # HA ingress gateway, local development
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-log = logging.getLogger("server")
 
 
 def load_options():
@@ -95,8 +93,7 @@ async def get_diagnostics(request):
 
 
 def meta_mqtt(app):
-    bridge = app.get("bridge")
-    return bridge.status if bridge else "disabled"
+    return app["mgr"].services.get("MQTT", "disabled")
 
 
 async def post_autoconnect(request):
@@ -134,8 +131,9 @@ async def post_action(request):
 
 async def websocket(request):
     mgr = request.app["mgr"]
-    ws = web.WebSocketResponse(heartbeat=30)
+    ws = web.WebSocketResponse(heartbeat=30, timeout=2)
     await ws.prepare(request)
+    request.app["sockets"].add(ws)
 
     async def push(event):
         await ws.send_str(json.dumps(event))
@@ -148,6 +146,7 @@ async def websocket(request):
                 break
     finally:
         mgr.listeners.discard(push)
+        request.app["sockets"].discard(ws)
     return ws
 
 
@@ -158,22 +157,41 @@ META = {
 }
 
 
+async def run_service(mgr, opts, name):
+    try:
+        if name == "MQTT":
+            from mqtt_bridge import MqttBridge
+            await MqttBridge(mgr, opts).run()
+        else:
+            import audio
+            await audio.run(mgr, name)
+    except Exception as exc:
+        reason = str(exc) or type(exc).__name__
+        await mgr.service_status(name, f"unavailable. {reason}", warning=True)
+
+
 async def on_startup(app):
     mgr = app["mgr"]
-    if app["opts"].get("mqtt_discovery", True):
-        app["bridge"] = MqttBridge(mgr, app["opts"])
-        app["bridge_task"] = asyncio.create_task(app["bridge"].run())
-    await mgr.refresh_health()
-    app["health_task"] = asyncio.create_task(mgr.health_loop())
+    opts = app["opts"]
+    app["sockets"] = set()
     await mgr.refresh_paired()
-    target = mgr.autoconnect_target()
-    if target:
-        log.info("auto-connecting to %s", target)
-        mgr.auto_reconnect(target)
+    await mgr.refresh_health()
+    app["tasks"] = [asyncio.create_task(mgr.health_loop())]
+    for name, enabled in (("MQTT", opts.get("mqtt_discovery", True)), ("AirPlay", opts.get("airplay")),
+                          ("Cast", opts.get("cast"))):
+        if enabled:
+            mgr.services[name] = "starting"
+            app["tasks"].append(asyncio.create_task(run_service(mgr, opts, name)))
+
+
+async def on_shutdown(app):
+    await asyncio.gather(*(ws.close(code=1001) for ws in app["sockets"]))
 
 
 async def on_cleanup(app):
-    app["health_task"].cancel()
+    for task in app["tasks"]:
+        task.cancel()
+    await asyncio.gather(*app["tasks"], return_exceptions=True)
     await app["mgr"].disconnect()
 
 
@@ -202,6 +220,7 @@ def main():
     app.router.add_get("/api/ws", websocket)
     app.router.add_static("/static", STATIC)
     app.on_startup.append(on_startup)
+    app.on_shutdown.append(on_shutdown)
     app.on_cleanup.append(on_cleanup)
     web.run_app(app, host="0.0.0.0", port=PORT)
 

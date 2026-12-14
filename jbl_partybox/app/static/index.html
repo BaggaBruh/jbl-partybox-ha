@@ -42,7 +42,11 @@
   .device .meta { flex: 1; min-width: 0; }
   .device .name { font-weight: 600; }
   .device .sub { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
-  .device .actions { display: flex; gap: 6px; flex: none; }
+  .device .actions { display: flex; gap: 6px; flex-wrap: wrap; justify-content: end; }
+  @media (max-width: 560px) {
+    .device { flex-direction: column; align-items: stretch; }
+    .device .actions { justify-content: start; }
+  }
   .device .name { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .tag { font-size: 11px; font-weight: 500; padding: 1px 8px; border-radius: 99px; background: var(--chip); color: var(--muted); }
   .tag.auto { background: var(--accent-soft); color: var(--accent); }
@@ -95,6 +99,8 @@
   .eq input { writing-mode: vertical-lr; direction: rtl; width: 32px; height: 120px; }
   .eq .lbl { font-size: 12px; color: var(--muted); }
   .patterns { display: grid; grid-template-columns: repeat(auto-fill, minmax(84px, 1fr)); gap: 6px; }
+  .patterns:has(button:nth-child(5):last-child) { grid-template-columns: repeat(auto-fit, minmax(60px, 1fr)); }
+  .patterns button { padding-inline: 4px; }
   .patterns button.on { border-color: var(--accent); color: var(--accent); }
   .info { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; font-size: 14px; }
   .info dt { color: var(--muted); }
@@ -122,7 +128,7 @@
   <div class="field">
     <label for="adapter">Bluetooth adapter</label>
     <select id="adapter"></select>
-    <div class="hint">Changing it disconnects the speaker. Speakers have to be paired on the adapter you use.</div>
+    <div class="hint">Changing adapters disconnects the speaker. For audio, pair it on the selected adapter.</div>
   </div>
   <div class="field">
     <label for="autoconnect">Auto-connect to</label>
@@ -153,7 +159,8 @@
       <button id="resume">Resume now</button>
     </div>
     <div id="devices" class="devices"></div>
-    <p class="empty">New speaker? Put it in Bluetooth pairing mode, then press Scan.</p>
+    <div id="receivers" class="empty" role="status"></div>
+    <p class="empty">Press Scan, then choose Connect for Bluetooth LE control or Pair and connect for audio.</p>
   </section>
 
   <section class="card ctl">
@@ -176,7 +183,11 @@
 
   <section class="card ctl">
     <h2>Sound</h2>
-    <div class="row"><label>Bass boost</label></div>
+    <div id="inputs" hidden>
+      <div class="row"><label>Input</label></div>
+      <div class="seg" id="sources"></div>
+    </div>
+    <div class="row" style="margin-top:16px"><label>Bass boost</label></div>
     <div class="seg" id="bass">
       <button data-v="0">Off</button><button data-v="1">Boost 1</button><button data-v="2">Boost 2</button>
     </div>
@@ -201,6 +212,22 @@
     <div class="row">
       <label>Color</label>
       <input type="color" id="color" value="#ff6b00">
+    </div>
+    <div class="row" data-cap="light_color_lock">
+      <label>Color lock</label>
+      <label class="switch"><input type="checkbox" data-toggle="light_color_lock"><span></span></label>
+    </div>
+    <div class="row" data-cap="flash_constant">
+      <label>Flash strobe</label>
+      <label class="switch"><input type="checkbox" data-toggle="flash_constant"><span></span></label>
+    </div>
+    <div class="row" data-cap="flash_music">
+      <label>Flash music</label>
+      <label class="switch"><input type="checkbox" data-toggle="flash_music"><span></span></label>
+    </div>
+    <div class="row" data-cap="flash_selective">
+      <label>Flash selective</label>
+      <label class="switch"><input type="checkbox" data-toggle="flash_selective"><span></span></label>
     </div>
   </section>
 
@@ -248,7 +275,7 @@ const $$ = (s) => [...document.querySelectorAll(s)];
 let snap = { status: "disconnected", state: {}, devices: [] };
 let meta = { light_patterns: {} };
 let dragging = false;
-let pausedUntil = 0, autoKey = "", adapterKey = "";
+let pausedUntil = 0, autoKey = "", adapterKey = "", patternKey = "", sourceKey = "";
 
 async function api(path, body) {
   const r = await fetch(path, { method: body === undefined ? "GET" : "POST",
@@ -269,9 +296,12 @@ function render() {
   const status = snap.pairing ? "pairing" : snap.status === "disconnected" && snap.reconnecting ? "connecting" : snap.status;
   $("#status").textContent = status; $("#status").className = "pill " + (status === "pairing" ? "connecting" : status);
   renderBluetooth();
+  $("#receivers").textContent = Object.entries(snap.services || {})
+    .filter(([name]) => name !== "MQTT").map(([name, status]) => name + ": " + status).join(" · ");
   const caps = snap.capabilities || {};
   $$("[data-cap]").forEach((el) => (el.hidden = caps[el.dataset.cap] === false));
-  $("#title").textContent = s.name || "PartyBox";
+  const currentName = snap.devices.find((d) => d.address === snap.address)?.name;
+  $("#title").textContent = s.name || (currentName !== snap.address && currentName) || "PartyBox";
   $("#disconnect").hidden = snap.status !== "connected";
   $("#scan").disabled = !!snap.scanning;
   $("#scan").textContent = snap.scanning ? "Scanning…" : "Scan";
@@ -292,8 +322,8 @@ function render() {
     el.querySelector(".name span").textContent = d.name;
     if (d.address === snap.auto_target) addTag(el, "Auto-connect", "auto");
     if (!d.known && d.paired) addTag(el, d.partybox ? "Paired" : "Paired, may not be a PartyBox");
-    const unpaired = !d.known && !d.paired;
-    if (unpaired) addTag(el, d.partybox ? "Not paired" : "Not paired, may not be a PartyBox");
+    if (active) addTag(el, snap.transport === "gatt" ? "Bluetooth LE" : "Classic Bluetooth");
+    else if (!d.paired) addTag(el, d.ble ? "Bluetooth LE" : d.partybox ? "Not paired" : "Not paired, may not be a PartyBox");
     const sub = [d.address];
     if (d.rssi != null) sub.push(`nearby, ${d.rssi} dBm`);
     if (d.last_connected) sub.push(`last used ${ago(d.last_connected)}`);
@@ -308,17 +338,13 @@ function render() {
     const b = document.createElement("button");
     if (active) { b.textContent = "Connected"; b.disabled = true; }
     else if (busy) { b.textContent = "Cancel"; b.onclick = () => api("api/disconnect", {}).catch(toast); }
-    else if (unpaired) {
-      b.textContent = "Pair and connect"; b.className = "primary";
-      b.onclick = () => api("api/connect", { address: d.address, pair: true }).catch(toast);
-      if (d.ble) {  // reachable over BLE without pairing
-        const c = document.createElement("button"); c.textContent = "Connect";
-        c.onclick = () => api("api/connect", { address: d.address }).catch(toast);
-        actions.appendChild(c);
-      }
-    }
     else { b.textContent = "Connect"; b.className = "primary"; b.onclick = () => api("api/connect", { address: d.address }).catch(toast); }
     actions.appendChild(b);
+    if (!busy && !active && !d.paired) {
+      const pair = document.createElement("button"); pair.textContent = "Pair and connect";
+      pair.onclick = () => api("api/connect", { address: d.address, pair: true }).catch(toast);
+      actions.appendChild(pair);
+    }
     list.appendChild(el);
   }
 
@@ -328,6 +354,32 @@ function render() {
   if (!dragging && s.volume != null) { $("#volume").value = s.volume; $("#volout").textContent = s.volume; }
   $("#mute").innerHTML = s.muted ? "&#128263;" : "&#128266;";
 
+  const patterns = caps.light_patterns || meta.light_patterns || {};
+  const pk = JSON.stringify(patterns);
+  if (pk !== patternKey) {
+    patternKey = pk;
+    const pg = $("#patterns");
+    pg.innerHTML = "";
+    for (const [id, name] of Object.entries(patterns)) {
+      const b = document.createElement("button"); b.textContent = name; b.dataset.id = id;
+      b.onclick = () => act("light_pattern", +id);
+      pg.appendChild(b);
+    }
+  }
+  const sources = caps.audio_sources || [];
+  $("#inputs").hidden = !sources.length;
+  const sk = JSON.stringify(sources);
+  if (sk !== sourceKey) {
+    sourceKey = sk;
+    const sg = $("#sources");
+    sg.innerHTML = "";
+    for (const src of sources) {
+      const b = document.createElement("button"); b.textContent = src.toUpperCase(); b.dataset.src = src;
+      b.onclick = () => act("audio_source", src);
+      sg.appendChild(b);
+    }
+  }
+  $$("#sources button").forEach((b) => b.classList.toggle("on", b.dataset.src === s.audio_source));
   $$("#bass button").forEach((b) => b.classList.toggle("on", +b.dataset.v === (s.bass_boost ?? -1)));
   $("#eqon").checked = !!s.eq_enabled;
   $$("#eq input").forEach((i) => {
@@ -337,6 +389,7 @@ function render() {
   });
 
   $("#light").checked = !!s.light_on;
+  if (s.light_color && document.activeElement !== $("#color")) $("#color").value = s.light_color;
   $$("#patterns button").forEach((b) => b.classList.toggle("on", +b.dataset.id === s.light_pattern));
   $$("[data-toggle]").forEach((i) => (i.checked = !!s[i.dataset.toggle]));
 
@@ -345,7 +398,7 @@ function render() {
     ["Battery", s.ac_powered ? "AC power" : s.battery != null ? `${s.battery}%${s.charging ? " (charging)" : ""}` : null],
     ["Source", s.audio_source], ["Firmware", s.firmware], ["Product ID", s.product_id],
     ["Model ID", s.model_id], ["Serial", s.serial], ["MAC", s.mac || snap.address],
-    ["Home Assistant", meta.mqtt],
+    ["Home Assistant", snap.services?.MQTT || meta.mqtt],
   ].filter(([, v]) => v != null && v !== "");
   $("#info").innerHTML = "";
   for (const [k, v] of info) {
@@ -479,12 +532,6 @@ $("#raw").onkeydown = (e) => { if (e.key === "Enter") $("#sendraw").click(); };
   try {
     const st = await api("api/state");
     meta = st.meta; snap = st;
-    const pg = $("#patterns");
-    for (const [id, name] of Object.entries(meta.light_patterns)) {
-      const b = document.createElement("button"); b.textContent = name; b.dataset.id = id;
-      b.onclick = () => act("light_pattern", +id);
-      pg.appendChild(b);
-    }
     st.log.forEach(addLog);
     render();
   } catch (e) { toast(e); }

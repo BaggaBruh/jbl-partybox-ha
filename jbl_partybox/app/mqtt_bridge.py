@@ -20,10 +20,15 @@ BASS_OPTIONS = ["Off", "Boost 1", "Boost 2"]
 PATTERN_BY_NAME = {name: pid for pid, name in p.LIGHT_PATTERNS.items()}
 
 
+def _on_off(key):
+    # Retained discovery can outlive the first, partial state after a reconnect.
+    return "{{ {true: 'ON', false: 'OFF'}.get(value_json.get('" + key + "'), '') }}"
+
+
 def _switch(obj, name, key, icon, action=None, needs_state=True):
     return ("switch", obj, {
         "name": name, "icon": icon,
-        "value_template": f"{{{{ 'ON' if value_json.{key} else 'OFF' }}}}",
+        "value_template": _on_off(key),
         "payload_on": "ON", "payload_off": "OFF",
     }, action or key, key if needs_state else None)
 
@@ -32,7 +37,7 @@ def _switch(obj, name, key, icon, action=None, needs_state=True):
 ENTITIES = [
     ("number", "volume", {
         "name": "Volume", "icon": "mdi:volume-high", "min": 0, "max": p.VOLUME_MAX, "step": 1,
-        "mode": "slider", "value_template": "{{ value_json.volume }}",
+        "mode": "slider", "value_template": "{{ value_json.volume | default('') }}",
     }, "volume", "volume"),
     _switch("mute", "Mute", "muted", "mdi:volume-off", "mute"),
     ("button", "play", {"name": "Play", "icon": "mdi:play"}, "play", None),
@@ -48,23 +53,27 @@ ENTITIES = [
     ("sensor", "artist", {"name": "Artist", "icon": "mdi:account-music",
                           "value_template": "{{ value_json.artist | default('') }}"}, None, None),
     ("sensor", "audio_source", {"name": "Audio source", "icon": "mdi:import",
-                                "value_template": "{{ value_json.audio_source }}"}, None, "audio_source"),
+                                "value_template": "{{ value_json.audio_source | default('unknown') }}"}, None, "audio_source"),
+    ("select", "audio_source", {
+        "name": "Input", "icon": "mdi:import",
+        "value_template": "{{ value_json.audio_source | default('') }}",
+    }, "audio_source", None),
     ("sensor", "battery", {
         "name": "Battery", "device_class": "battery", "unit_of_measurement": "%", "state_class": "measurement",
-        "value_template": "{{ value_json.battery }}",
+        "value_template": "{{ value_json.battery | default('') }}",
     }, None, "battery"),
     ("binary_sensor", "charging", {
         "name": "Charging", "device_class": "battery_charging",
-        "value_template": "{{ 'ON' if value_json.charging else 'OFF' }}",
+        "value_template": _on_off("charging"),
     }, None, "battery"),
     ("select", "bass_boost", {
         "name": "Bass boost", "icon": "mdi:speaker", "options": BASS_OPTIONS,
-        "value_template": "{{ " + json.dumps(BASS_OPTIONS) + "[value_json.bass_boost | int(0)] }}",
+        "value_template": "{{ " + json.dumps(BASS_OPTIONS) + "[value_json.get('bass_boost')] | default('') }}",
     }, "bass_boost", "bass_boost"),
     _switch("eq", "Custom EQ", "eq_enabled", "mdi:equalizer", "eq_enabled"),
     *[("number", f"eq_{band}", {
         "name": f"EQ {band}", "icon": "mdi:tune-vertical", "min": -2, "max": 2, "step": 1, "mode": "slider",
-        "value_template": f"{{{{ value_json.eq_{band} }}}}", "entity_category": "config",
+        "value_template": f"{{{{ value_json.eq_{band} | default('') }}}}", "entity_category": "config",
     }, f"eq_{band}", f"eq_{band}") for band in ("bass", "mid", "treble")],
     _switch("feedback_tone", "Feedback tones", "feedback_tone", "mdi:bell-ring"),
     # The speaker doesn't report these two, so they're always offered and show the last value set
@@ -72,8 +81,12 @@ ENTITIES = [
     _switch("lock_panel", "Lock top panel", "lock_panel", "mdi:lock", needs_state=False),
     ("light", "light_show", {
         "name": "Light show", "icon": "mdi:led-strip-variant", "schema": "json",
-        "supported_color_modes": ["rgb"], "effect": True, "effect_list": list(PATTERN_BY_NAME),
+        "supported_color_modes": ["rgb"], "effect": True,
     }, "light", None),
+    _switch("light_color_lock", "Light color lock", "light_color_lock", "mdi:palette-outline"),
+    _switch("flash_constant", "Flash strobe", "flash_constant", "mdi:flash"),
+    _switch("flash_music", "Flash music", "flash_music", "mdi:flash-auto"),
+    _switch("flash_selective", "Flash selective", "flash_selective", "mdi:flash-outline"),
     ("button", "refresh", {"name": "Refresh", "icon": "mdi:refresh", "entity_category": "diagnostic"},
      "refresh", None),
     ("button", "power_off", {"name": "Power off", "icon": "mdi:power"}, "power_off", None),
@@ -84,6 +97,7 @@ ENTITIES = [
 ENTITY_CAPABILITY = {
     "eq": "eq", "eq_bass": "eq", "eq_mid": "eq", "eq_treble": "eq", "feedback_tone": "feedback_tone",
     "volume_boost": "volume_boost", "lock_panel": "lock_panel", "power_off": "power_off",
+    **{name: name for name in p.LIGHT_TOGGLES},
 }
 
 
@@ -97,10 +111,13 @@ class MqttBridge:
         self.opts = options
         self.prefix = options.get("discovery_prefix") or "homeassistant"
         self._dirty = asyncio.Event()
-        self._published = set()  # (speaker id, object id) with discovery sent
+        self._published = {}  # discovery topic -> last retained payload
         self._known_ids = set()
-        self.status = "starting"
         mgr.listeners.add(self._on_event)
+
+    @property
+    def status(self):
+        return self.mgr.services.get("MQTT", "starting")
 
     async def _on_event(self, event):
         if event.get("type") == "state":
@@ -113,12 +130,14 @@ class MqttBridge:
                 "username": self.opts.get("mqtt_username") or None,
                 "password": self.opts.get("mqtt_password") or None,
             }
+        socket_path = os.environ.get("SUPERVISOR_SOCKET")
         token = os.environ.get("SUPERVISOR_TOKEN")
-        if not token:
+        if not socket_path and not token:
             return None
-        async with aiohttp.ClientSession() as http:
-            async with http.get("http://supervisor/services/mqtt",
-                                headers={"Authorization": f"Bearer {token}"}) as r:
+        connector = aiohttp.UnixConnector(path=socket_path) if socket_path else None
+        headers = {} if socket_path else {"Authorization": f"Bearer {token}"}
+        async with aiohttp.ClientSession(connector=connector, timeout=aiohttp.ClientTimeout(total=10)) as http:
+            async with http.get("http://supervisor/services/mqtt", headers=headers) as r:
                 if r.status != 200:
                     return None
                 data = (await r.json()).get("data") or {}
@@ -133,7 +152,8 @@ class MqttBridge:
             except Exception as e:
                 log.warning("MQTT service lookup failed: %s", e)
             if not creds or not creds.get("host"):
-                self.status = "no MQTT broker (install Mosquitto or set mqtt_host)"
+                await self.mgr.service_status("MQTT", "no broker. Install Mosquitto or set mqtt_host. Retrying in 60 s.",
+                                              warning=True)
                 await asyncio.sleep(60)
                 continue
             try:
@@ -141,8 +161,7 @@ class MqttBridge:
                 async with aiomqtt.Client(creds["host"], int(creds["port"]), username=creds["username"],
                                           password=creds["password"], will=will,
                                           identifier="partybox-app") as client:
-                    self.status = f"connected to {creds['host']}:{creds['port']}"
-                    log.info("MQTT %s", self.status)
+                    await self.mgr.service_status("MQTT", f"connected to {creds['host']}:{creds['port']}")
                     self._published.clear()
                     await client.publish(BRIDGE_STATUS, "online", retain=True)
                     await client.subscribe(f"{BASE}/+/+/set")
@@ -151,11 +170,17 @@ class MqttBridge:
                     try:
                         async for msg in client.messages:
                             await self._on_message(msg)
+                    except asyncio.CancelledError:
+                        try:
+                            await client.publish(BRIDGE_STATUS, "offline", retain=True, timeout=2)
+                        except aiomqtt.MqttError as exc:
+                            log.warning("Could not mark MQTT bridge offline: %s", exc)
+                        raise
                     finally:
                         publisher.cancel()
+                        await asyncio.gather(publisher, return_exceptions=True)
             except aiomqtt.MqttError as e:
-                self.status = f"MQTT error: {e}"
-                log.warning("%s; retrying in 10 s", self.status)
+                await self.mgr.service_status("MQTT", f"{e}. Retrying in 10 s.", warning=True)
                 await asyncio.sleep(10)
 
     async def _publisher(self, client):
@@ -184,9 +209,10 @@ class MqttBridge:
             return  # a speaker being tried for the first time isn't a Home Assistant device yet
         self._known_ids.add(sid)
 
+        caps = p.capabilities(state)
         device = {
             "identifiers": [f"partybox_{sid}"], "connections": [["bluetooth", mgr.address]],
-            "name": state.get("name") or self._device_name(), "manufacturer": "JBL", "model": "PartyBox",
+            "name": state.get("name") or self._device_name(), "manufacturer": "JBL", "model": caps["model"] or "PartyBox",
         }
         if state.get("firmware"):
             device["sw_version"] = state["firmware"]
@@ -200,17 +226,24 @@ class MqttBridge:
             "state_topic": f"{base}/connected", "availability_topic": BRIDGE_STATUS, "device": device,
         }
         await self._discover(client, sid, "binary_sensor", "connected", connected_cfg)
-        caps = p.capabilities(state)
+        await client.publish(f"{base}/connected", "ON" if connected else "OFF", retain=True)
+        await client.publish(f"{base}/availability", "online" if connected else "offline", retain=True)
+        if not connected or not state:
+            return
         for component, obj, cfg, action, needs in ENTITIES:
-            if not caps.get(ENTITY_CAPABILITY.get(obj), True):
+            if not caps.get(ENTITY_CAPABILITY.get(obj), True) or (
+                component == "select" and obj == "audio_source" and not caps["audio_sources"]
+            ):
                 # Discovery may already have gone out before the speaker reported its features
-                if (sid, obj, None) not in self._published:
-                    self._published = {k for k in self._published if k[:2] != (sid, obj)} | {(sid, obj, None)}
-                    await client.publish(f"{self.prefix}/{component}/partybox_{sid}/{obj}/config", "", retain=True)
+                await self._discover(client, sid, component, obj, None)
                 continue
             if needs and needs not in state:
                 continue
             full = {**cfg, **availability, "unique_id": f"partybox_{sid}_{obj}", "device": device}
+            if obj == "light_show":
+                full["effect_list"] = list(caps["light_patterns"].values())
+            elif component == "select" and obj == "audio_source":
+                full["options"] = caps["audio_sources"]
             if component == "light":
                 full.update(state_topic=f"{base}/light", command_topic=f"{base}/{obj}/set")
             else:
@@ -220,17 +253,17 @@ class MqttBridge:
                     full["command_topic"] = f"{base}/{obj}/set"
             await self._discover(client, sid, component, obj, full)
 
-        await client.publish(f"{base}/connected", "ON" if connected else "OFF", retain=True)
-        await client.publish(f"{base}/availability", "online" if connected else "offline", retain=True)
         await client.publish(f"{base}/state", json.dumps(state), retain=True)
-        await client.publish(f"{base}/light", json.dumps(self._light_state(state)), retain=True)
+        if "light_on" in state:
+            await client.publish(f"{base}/light", json.dumps(self._light_state(state)), retain=True)
 
     async def _discover(self, client, sid, component, obj, cfg):
-        key = (sid, obj, cfg["device"]["name"])
-        if key in self._published:
+        topic = f"{self.prefix}/{component}/partybox_{sid}/{obj}/config"
+        payload = json.dumps(cfg) if cfg is not None else ""
+        if self._published.get(topic) == payload:
             return
-        self._published = {k for k in self._published if k[:2] != (sid, obj)} | {key}
-        await client.publish(f"{self.prefix}/{component}/partybox_{sid}/{obj}/config", json.dumps(cfg), retain=True)
+        await client.publish(topic, payload, retain=True)
+        self._published[topic] = payload
 
     def _device_name(self):
         name = self.mgr.device_name(self.mgr.address)
@@ -238,11 +271,13 @@ class MqttBridge:
 
     @staticmethod
     def _light_state(state):
-        out = {"state": "ON" if state.get("light_on") else "OFF", "color_mode": "rgb"}
-        if state.get("light_pattern") in p.LIGHT_PATTERNS:
-            out["effect"] = p.LIGHT_PATTERNS[state["light_pattern"]]
+        out = {"state": "ON" if state.get("light_on") else "OFF"}
+        patterns = p.capabilities(state)["light_patterns"]
+        if state.get("light_pattern") in patterns:
+            out["effect"] = patterns[state["light_pattern"]]
         color = state.get("light_color")
         if color:
+            out["color_mode"] = "rgb"
             c = color.lstrip("#")
             out["color"] = {"r": int(c[0:2], 16), "g": int(c[2:4], 16), "b": int(c[4:6], 16)}
         return out
@@ -273,6 +308,8 @@ class MqttBridge:
         on = payload.upper() == "ON"
         if obj == "volume":
             await mgr.action("volume", int(float(payload)))
+        elif obj == "audio_source":
+            await mgr.action("audio_source", payload)
         elif obj == "bass_boost":
             await mgr.action("bass_boost", BASS_OPTIONS.index(payload))
         elif obj == "eq" or obj.startswith("eq_"):
@@ -295,7 +332,7 @@ class MqttBridge:
                 await mgr.action("light_color", f"#{int(c['r']):02x}{int(c['g']):02x}{int(c['b']):02x}")
             if "effect" not in cmd and "color" not in cmd:
                 await mgr.action("light", True)
-        elif obj in ("mute", "feedback_tone", "volume_boost", "lock_panel"):
+        elif obj in ("mute", "feedback_tone", "volume_boost", "lock_panel") or obj in p.LIGHT_TOGGLES:
             await mgr.action(obj, on)
         elif obj in ("play", "pause", "next", "previous", "refresh", "power_off"):
             await mgr.action("prev" if obj == "previous" else obj)

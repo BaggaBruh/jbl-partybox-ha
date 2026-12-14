@@ -1,5 +1,80 @@
 # Changelog
 
+## Unreleased
+
+### Playback
+
+- Advertise the selected PartyBox by name as a network speaker. AirPlay and Cast
+  are independent options, both off by default. MQTT and Bluetooth control work
+  with both receivers disabled.
+- Bundle Shairport Sync for direct AirPlay from phones and Music Assistant. It
+  accepts playback without a password, so use it on a trusted network.
+- Let Home Assistant's Google Cast integration and Music Assistant's Chromecast
+  provider discover an audio player. Play MP3, FLAC and WAV from the same host,
+  with play, pause, stop, mute and volume control. Reject remote URLs and redirects.
+- Accept local streams from the optional AirCast bridge on its assigned port.
+  Its extra AirPlay listing can have a `+` suffix. Music Assistant may keep
+  separate queues or group players that share an IP address.
+- Give the new stream control before sending audio. Switching between the app's
+  receivers stops the previous stream. Close the old Cast channel when changing
+  apps so AirCast can reconnect. Ignore idle connections, status requests and
+  paused Cast preloads when deciding which receiver can play.
+- On the 310, select Bluetooth when AirPlay or Cast starts or resumes. Keep
+  AUX and USB selected while idle. If control reconnects during playback, select
+  Bluetooth then.
+- Match the selected adapter and A2DP output, even when idle. On output loss,
+  withdraw the listings, close the listeners and stop audio. Restore the same
+  identities on reconnect. Keep audio off the host's default output.
+- Document setup, local network requirements and the delay with video.
+
+### Bluetooth and controls
+
+- Use one time-limited scan for LE and Classic devices. Keep automatic reconnects out
+  of active scans. Identify renamed 310s from their advertisements and show nearby
+  paired speakers, signal strength and the active connection type.
+- Use **Connect** for LE control without requiring A2DP. **Pair and connect** explicitly
+  pairs for audio, including on previously remembered speakers. Scope pairing to the
+  selected device, restore the previous Bluetooth preference and report trust failures.
+- Reuse an active audio link on the 310 before trying a host reconnect. Remember the
+  model, name and working connection type. Check adapter, BLE and Classic socket support
+  and resume auto-connect after recovery.
+- Send a heartbeat on refresh, handle incomplete replies, read firmware from feature
+  reports when needed and limit names to 16 UTF-8 bytes without cutting a character.
+- Document and use the 310's input command to switch between Bluetooth, AUX and USB
+  from the panel or MQTT. Read back input and name after changes.
+- On the 310, show only Rock, Neon, Club, Flow and Ripple. Hide unsupported controls
+  such as power off and reject unsupported commands. Keep other models' choices.
+- Read the 310's light state, lock a colour or cycle hues and control strobe, music and
+  selective flashes separately. Switching the lights off clears all three. Refresh the
+  reported state after changes.
+
+### Home Assistant
+
+- Keep the audio source sensor alongside the new input selector. Publish the 310's
+  colour lock and flash switches. Match the effect list to the model and withdraw
+  unsupported controls. Update MQTT discovery when the model, name, firmware or
+  capabilities change and tolerate partial state on reconnect.
+- Support the Supervisor socket for broker credentials. Skip identical discovery
+  messages, republish on Home Assistant restart and mark old speakers offline.
+- Show service status in the panel and log warnings for missing dependencies,
+  unavailable Bluetooth or host audio, busy ports, broker errors and failed playback.
+  Retry temporary failures independently while the other services keep running.
+- Run the audio workers without root privileges. Close receivers, MQTT and panel
+  connections on shutdown and update availability.
+- Improve the phone layout, include light and adapter details in scrubbed diagnostics,
+  and update the protocol notes, setup guide, screenshots, demo and regression tests.
+
+### Hardware checks
+
+Verified input switching and all three flash controls on a PartyBox 310 running
+firmware 1.55.0. Music Assistant played a full playlist over AirPlay without
+interruptions and streamed over Cast on Home Assistant OS. Home Assistant also
+played a local WAV through its native Cast entity and switched to Music Assistant's
+AirPlay player and back to Cast with one active receiver at a time. An iPhone
+played through direct AirPlay and AirCast. The 310 acknowledged the automatic
+Bluetooth input command on both paths. After one restart, AirCast dropped its
+extra listing while direct AirPlay and Cast were available.
+
 ## 1.3.0
 
 - **Faster reconnects when the speaker reconnects itself first:** after Home Assistant loses the
